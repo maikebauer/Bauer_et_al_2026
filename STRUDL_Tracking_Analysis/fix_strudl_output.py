@@ -126,8 +126,8 @@ def build_paired_track_records(corrected_dict, strudl_tracks_by_key):
     must not decide which tracks are available to compare. A CME STRUDL never detected, or
     whose front never reached Earth's position angle, is kept with no automatic counterpart.
     strudlTrackAvailable says an automatic track exists to compare against, which is narrower
-    than STRUDL having detected the CME: cmeID_strudl is set for 135 of the tracks but only 80
-    of those survive the ecliptic-correction and Earth-position-angle cuts.
+    than STRUDL having detected the CME: a track with cmeID_strudl set can still fail the
+    ecliptic-correction and Earth-position-angle cuts.
     """
 
     paired = []

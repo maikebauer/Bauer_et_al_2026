@@ -1,3 +1,4 @@
+import json
 import numpy as np
 import pandas as pd
 from datetime import datetime
@@ -7,9 +8,13 @@ import os
 import matplotlib.dates as mdates
 import matplotlib.patheffects as pe
 from matplotlib.patches import Circle, Patch
+from matplotlib.lines import Line2D
 from matplotlib.colors import to_rgba, LinearSegmentedColormap, LogNorm
 from scipy.optimize import minimize
-from scipy.stats import gaussian_kde, mannwhitneyu, fisher_exact, chi2_contingency, spearmanr, wilcoxon, t as student_t
+from scipy.stats import gaussian_kde, mannwhitneyu, fisher_exact, chi2_contingency, spearmanr, wilcoxon, t as student_t, chi2 as chi2_dist
+import statsmodels.formula.api as smf
+from statsmodels.stats.contingency_tables import StratifiedTable
+from statsmodels.stats.proportion import proportion_confint
 from scipy.stats.contingency import odds_ratio as conditional_odds_ratio
 from matplotlib.gridspec import GridSpec
 import sys
@@ -20,31 +25,20 @@ import helper_functions
 import functions as elevohi_functions
 
 def convert_time(time_data, format='%Y-%m-%dT%H:%MZ'):
-    """Parse `time_data` for `load_donki_data`; pd.NaT when it does not parse."""
+    """Parse a timestamp string, or return pd.NaT if it does not parse."""
 
     try:
         converted_time = datetime.strptime(time_data, format)
     except (ValueError, TypeError):
         converted_time = pd.NaT
-    
+
     return converted_time
 
 def load_donki_data(file_path):
     """
-    Read the matched DONKI CME analyses and reduce them to the analysis period.
+    Load the matched DONKI CME analyses for 2024-05-01 to 2026-04-30, one per CME.
 
-    Parameters
-    ----------
-    file_path : str
-        Path to DONKI_cme_analyses_matched.json.
-
-    Returns
-    -------
-    tuple of pandas.DataFrame
-        (deduplicated, filtered). Both cover 2024-05-01 to 2026-04-30 on `time21_5` and
-        exclude the 'TE' feature code, which is a time extrapolation rather than a
-        measurement. The first keeps one analysis per `associatedActivityID`, the 'LE'
-        one where a CME has both, since featureCode sorts ahead of 'SH'.
+    Where a CME has both an 'LE' and an 'SH' analysis, the 'LE' one is kept.
     """
 
     donki_df = pd.read_json(file_path)
@@ -58,14 +52,9 @@ def load_donki_data(file_path):
 
     donki_df_filtered = donki_df[(donki_df['time21_5'] >= time_range[0]) & (donki_df['time21_5'] <= time_range[1])]
     donki_df_filtered = donki_df_filtered[donki_df_filtered['featureCode'] != 'TE']
-    donki_df_dedupe = donki_df_filtered.sort_values(by='featureCode', axis=0).drop_duplicates(subset='associatedActivityID')
 
-    return donki_df_dedupe, donki_df_filtered
+    return donki_df_filtered.sort_values(by='featureCode', axis=0).drop_duplicates(subset='associatedActivityID')
 
-
-# ---------------------------------------------------------------------------
-# Venn diagram of the DONKI CME categories
-# ---------------------------------------------------------------------------
 
 # Set key -> (column of DONKI_cme_analyses_matched.json, how a CME qualifies).
 VENN_SETS = {
@@ -77,21 +66,21 @@ VENN_SETS = {
 }
 
 VENN_SET_LABELS = {
-    "D": "DONKI: unique CMEs with SH or LE entry",
-    "V": "VISIBLE-HI: visible in STEREO-A HI1",
-    "E": "IN-ECLIPTIC: propagating in the ecliptic",
-    "A": "ARRIVAL-ELLIPSE-POSSIBLE: ELEvo arrival possible",
-    "S": "STRUDL-MATCH: matched to STRUDL detection",
-    "I": "HAS-IN-SITU-ARRIVAL: in situ arrival at L1",
+    "D": "DONKI CMEs with LE entry",
+    "V": "Visible in STEREO-A HI-1",
+    "E": "Propagating in the ecliptic",
+    "A": "ELEvo arrival possible",
+    "S": "Matched to STRUDL detection",
+    "I": "In situ arrival at L1",
 }
 
-# color_dict keys, one per set
-VENN_SET_COLOR_KEYS = {
-    "V": "geosphere_purple",
-    "E": "venn_blue",
-    "A": "venn_red",
-    "S": "geosphere_green",
-    "I": "my_pink",
+# line style and hatch tell the sets apart where color fails, e.g. for colorblind readers
+VENN_SET_STYLES = {
+    "V": {"fill": "geosphere_midnight_green", "edge": "geosphere_midnight_green", "ls": "-", "hatch": None},
+    "E": {"fill": "geosphere_violet", "edge": "geosphere_violet", "ls": "--", "hatch": None},
+    "A": {"fill": "geosphere_orange", "edge": "geosphere_orange", "ls": "-", "hatch": "//"},
+    "S": {"fill": "geosphere_lime", "edge": "geosphere_lime_shade", "ls": "-.", "hatch": None},
+    "I": {"fill": "geosphere_purple", "edge": "geosphere_purple", "ls": ":", "hatch": "\\"},
 }
 
 VENN_V_RADIUS = 3.0           # fixes the overall scale of the layout
@@ -107,20 +96,7 @@ VENN_REFERENCE_LAYOUT = {
 }
 
 def get_venn_set_masks(donki_df):
-    """
-    Membership of each Venn set, one boolean mask per set.
-
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`.
-
-    Returns
-    -------
-    dict of pandas.Series
-        One mask per VENN_SETS key. Shared by the Venn figure and
-        `geometry_skill_summary`, so the two cannot disagree on who is in which set.
-    """
+    """Boolean membership mask per VENN_SETS key."""
 
     masks = {}
 
@@ -136,23 +112,17 @@ def get_venn_region_counts(donki_df):
     """
     Count the CMEs in every exclusive region of the five Venn sets.
 
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`.
-
     Returns
     -------
     tuple of dict
-        (regions, totals). `regions` is keyed by the sets a CME belongs to, in VEASI
-        order (e.g. 'VEI'), the empty key holding the CMEs in none of them; `totals`
-        gives the per-set totals plus 'D' for all CMEs.
+        (regions, totals). `regions` is keyed by the sets a CME belongs to in VEASI order
+        (e.g. 'VEI'), with '' for CMEs in none of them. `totals` holds the per-set totals plus
+        'D' for all CMEs.
 
     Raises
     ------
     ValueError
-        If A is not contained in V and E, or S not in V. The layout solver assumes
-        both, so a diagram that contradicts the data must fail rather than be drawn.
+        If A is not contained in V and E, or S not in V. The layout solver assumes both.
     """
 
     masks = get_venn_set_masks(donki_df)
@@ -179,8 +149,7 @@ def get_venn_region_counts(donki_df):
     return regions, totals
 
 def _venn_layout_from_params(params):
-    """Unpack the solver's parameter vector into {set key: (x, y, r)} for
-    `_venn_layout_cost`; V's radius is pinned to VENN_V_RADIUS."""
+    """Unpack a solver parameter vector into {set key: (x, y, r)}, with V's radius pinned."""
 
     layout = {key: (float(params[3 * i]), float(params[3 * i + 1]), abs(float(params[3 * i + 2])))
               for i, key in enumerate(VENN_SETS)}
@@ -189,14 +158,12 @@ def _venn_layout_from_params(params):
     return layout
 
 def _venn_params_from_layout(layout):
-    """Flatten a layout into the solver's parameter vector, inverting
-    `_venn_layout_from_params` for `solve_venn_layout`."""
+    """Flatten a layout into a solver parameter vector."""
 
     return np.array([value for key in VENN_SETS for value in layout[key]], dtype=float)
 
 def _venn_grid(n_points, extent):
-    """Square sampling grid on [-`extent`, `extent`] for `_venn_measure_regions`, as
-    (X, Y, cell area)."""
+    """Square sampling grid on [-extent, extent], as (X, Y, cell area)."""
 
     g = np.linspace(-extent, extent, n_points, dtype=np.float32)
     X, Y = np.meshgrid(g, g)
@@ -204,8 +171,7 @@ def _venn_grid(n_points, extent):
     return X, Y, float((g[1] - g[0]) ** 2)
 
 def _venn_signed_distances(layout, grid):
-    """Per grid cell, the distance inside (positive) or outside (negative) each circle.
-    Serves `_venn_measure_regions`."""
+    """Per circle, the distance of each grid cell inside (positive) or outside (negative) it."""
 
     X, Y = grid[0], grid[1]
 
@@ -213,20 +179,13 @@ def _venn_signed_distances(layout, grid):
 
 def _venn_measure_regions(layout, grid):
     """
-    Measure every region a candidate layout actually creates. Serves `_venn_layout_cost`.
-
-    Parameters
-    ----------
-    layout : dict
-        {set key: (x, y, r)}.
-    grid : tuple
-        Sampling grid from `_venn_grid`.
+    Measure the regions a layout creates.
 
     Returns
     -------
     tuple of dict
-        (areas, clearance), both keyed by region as in `get_venn_region_counts`.
-        Clearance is the room a region has for its count label.
+        (areas, clearance), keyed by region as in `get_venn_region_counts`. Clearance is the
+        room a region has for its count label.
     """
 
     signed_distance = _venn_signed_distances(layout, grid)
@@ -247,7 +206,6 @@ def _venn_measure_regions(layout, grid):
         inside = code == value
         areas[region] = float(inside.sum()) * grid[2]
 
-        # room for a label is the distance to the region's closest boundary
         margin = np.minimum.reduce([signed_distance[key] if value >> i & 1 else -signed_distance[key]
                                     for i, key in enumerate(keys)])
         clearance[region] = float(margin[inside].max())
@@ -256,27 +214,17 @@ def _venn_measure_regions(layout, grid):
 
 def _venn_layout_cost(params, grid, log_targets):
     """
-    Score one candidate layout. Serves `_venn_anneal` and `solve_venn_layout`.
+    Score a candidate layout.
 
-    Region areas are matched to sqrt(N) up to a common factor, which keeps the small
-    regions readable without losing the size order. The cost also penalises missing
-    regions, regions the counts do not call for, labels without clearance, and A or S
-    escaping the circles that must contain them.
-
-    Parameters
-    ----------
-    params : array-like
-        Parameter vector as built by `_venn_params_from_layout`.
-    grid : tuple
-        Sampling grid from `_venn_grid`.
-    log_targets : dict
-        Target log area per region, 0.5 * log(count).
+    Region areas are matched to sqrt(N) up to a common factor, which keeps small regions
+    readable while preserving size order. Missing or unwanted regions, cramped labels, and A or
+    S escaping their containing circles are penalised.
 
     Returns
     -------
     tuple
-        (cost, layout, areas, clearance, missing). A layout missing one of the wanted
-        regions is scored above 1e3 and its areas are not comparable.
+        (cost, layout, areas, clearance, missing). A layout missing a wanted region scores
+        above 1e3.
     """
 
     layout = _venn_layout_from_params(params)
@@ -308,27 +256,10 @@ def _venn_layout_cost(params, grid, log_targets):
 
 def _venn_anneal(params, grid, log_targets, seed, n_iter, step, temperature):
     """
-    Anneal the five circle centres and radii. Serves `solve_venn_layout`.
+    Simulated annealing over the circle centres and radii.
 
-    Parameters
-    ----------
-    params : array-like
-        Starting parameter vector.
-    grid, log_targets : tuple, dict
-        Passed to `_venn_layout_cost`.
-    seed : int
-        Seeds the proposal stream, so a given start always anneals the same way.
-    n_iter : int
-        Proposals; the step is cut to a third after half of them.
-    step : float
-        Standard deviation of a proposal, in data units.
-    temperature : float
-        Initial acceptance temperature, decayed by 0.9985 per iteration.
-
-    Returns
-    -------
-    tuple
-        (best cost, best parameter vector).
+    The proposal step is cut to a third after half the iterations, and the temperature decays
+    by 0.9985 per iteration. Returns (best cost, best parameter vector).
     """
 
     rng = np.random.default_rng(seed)
@@ -352,23 +283,12 @@ def _venn_anneal(params, grid, log_targets, seed, n_iter, step, temperature):
 
     return best_cost, best
 
-def solve_venn_layout(regions, n_restarts=6, verbose=False):
+def solve_venn_layout(regions, n_restarts=6):
     """
     Find circle centres and radii that create exactly the regions in `regions`.
 
-    VENN_REFERENCE_LAYOUT is refined first, which suffices while the counts resemble
-    the ones it was found for; if a region is missing or an unwanted one appears, the
-    search restarts from a wider spread. Every step is seeded, so the same counts
-    always give the same figure.
-
-    Parameters
-    ----------
-    regions : dict
-        Region counts from `get_venn_region_counts`.
-    n_restarts : int, default=6
-        Cold restarts attempted after the reference layout.
-    verbose : bool, default=False
-        Print the accepted layout's cost and smallest label clearance.
+    Refines VENN_REFERENCE_LAYOUT first, then falls back to seeded restarts from a wider
+    spread, so the same counts always give the same figure.
 
     Returns
     -------
@@ -386,60 +306,36 @@ def solve_venn_layout(regions, n_restarts=6, verbose=False):
     check_grid = _venn_grid(400, 6.5)
     reference = _venn_params_from_layout(VENN_REFERENCE_LAYOUT)
 
-    attempts = [("reference layout", reference, 0, 600, 0.04, 0.05)]
+    attempts = [(reference, 0, 600, 0.04, 0.05)]
 
     for seed in range(n_restarts):
         start = reference + np.random.default_rng(1000 + seed).normal(0, 0.35, reference.size)
-        attempts.append((f"restart {seed}", start, seed, 2500, 0.14, 0.5))
+        attempts.append((start, seed, 2500, 0.14, 0.5))
 
     problems = []
 
-    for name, start, seed, n_iter, step, temperature in attempts:
+    for start, seed, n_iter, step, temperature in attempts:
         _, params = _venn_anneal(start, search_grid, log_targets, seed, n_iter, step, temperature)
-        cost, layout, areas, clearance, missing = _venn_layout_cost(params, check_grid, log_targets)
+        _, layout, areas, clearance, missing = _venn_layout_cost(params, check_grid, log_targets)
         unwanted = [region for region, area in areas.items() if region not in log_targets and area > 0.02]
         problems = missing + unwanted
 
         if not problems:
-            if verbose:
-                print(f"Venn layout from {name}: cost {cost:.3f}, smallest label clearance "
-                      f"{min(clearance[region] for region in log_targets):.2f}")
-
             return layout, areas, clearance
 
     raise RuntimeError("no Venn layout found; regions wrong in the best attempt: " + ", ".join(problems))
 
 def make_donki_venn_plot(donki_df, color_dict, font_params, SAVE_PLOT_PAPER_PATH):
     """
-    Draw the Venn diagram of the DONKI CME categories, with areas approx. prop. to sqrt(N).
+    Draw the Venn diagram of the DONKI CME categories, region areas approx. prop. to sqrt(N).
 
-    Saves donki_categories_venn.pdf and .png.
-
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`.
-    color_dict, font_params : dict
-        Palette and font sizes built in __main__.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
-
-    Returns
-    -------
-    tuple of dict
-        (regions, totals) as returned by `get_venn_region_counts`.
-
-    Raises
-    ------
-    RuntimeError
-        If a region of `regions` has no interior point in the solved layout.
+    Returns (regions, totals) as in `get_venn_region_counts`.
     """
 
     regions, totals = get_venn_region_counts(donki_df)
     layout, areas, clearance = solve_venn_layout(regions)
 
-    # the DONKI circle has to be grown to enclose the five sets, so it is the one region
-    # whose area is not proportional to sqrt(N)
+    # the DONKI circle must enclose all five sets, so its area is not proportional to sqrt(N)
     enclosing_radius = lambda c: max(np.hypot(c[0] - x, c[1] - y) + r for x, y, r in layout.values())
     donki_center = tuple(minimize(enclosing_radius, [0.0, 0.0], method="Nelder-Mead").x)
 
@@ -468,32 +364,32 @@ def make_donki_venn_plot(donki_df, color_dict, font_params, SAVE_PLOT_PAPER_PATH
 
         label_pos[region] = (float(X.flat[flat]), float(Y.flat[flat]))
 
-    set_colors = {key: color_dict[name] for key, name in VENN_SET_COLOR_KEYS.items()}
+    def set_style(key, fill_alpha):
+        style = VENN_SET_STYLES[key]
+        return dict(fc=to_rgba(color_dict[style["fill"]], fill_alpha), ec=color_dict[style["edge"]],
+                    ls=style["ls"], hatch=style["hatch"], hatch_linewidth=0.8, lw=2.2)
 
-    edge_colors = {key: tuple(0.8 * channel for channel in to_rgba(color)[:3])
-                   for key, color in set_colors.items()}
-
-    fig, ax = plt.subplots(figsize=(9, 10.5))
+    figsize = (9, 10.5)
+    font_params = _fonts_for_width(font_params, figsize[0])
+    fig, ax = plt.subplots(figsize=figsize)
 
     ax.add_patch(Circle(donki_center, donki_radius, fc=to_rgba("0.6", 0.06), ec="0.6", lw=2))
 
     for key, (x, y, r) in layout.items():
-        ax.add_patch(Circle((x, y), r, fc=to_rgba(set_colors[key], 0.10), ec=edge_colors[key], lw=2.2))
+        ax.add_patch(Circle((x, y), r, **set_style(key, 0.12)))
 
     for region, (x, y) in label_pos.items():
-        # a tight region takes a smaller number, to keep it clear of the circle edges
-        fontsize = 11 if not region or clearance[region] > 0.33 else 9
-        ax.text(x, y, regions[region], ha="center", va="center", fontsize=fontsize, color="0.15")
+        fontsize = font_params['heading_fontsize' if not region or clearance[region] > 0.33
+                               else 'legend_fontsize']
+        ax.text(x, y, regions[region], ha="center", va="center", fontsize=fontsize, color="0.1",
+                path_effects=[pe.withStroke(linewidth=3, foreground="white")])
 
-    handles = [Patch(fc=to_rgba("0.6", 0.2), ec="0.6",
-                     label=f"{VENN_SET_LABELS['D']} (N = {totals['D']})")]
-    handles += [Patch(fc=to_rgba(set_colors[key], 0.3), ec=edge_colors[key],
-                      label=f"{VENN_SET_LABELS[key]} (N = {totals[key]})") for key in layout]
+    handles = [Patch(fc=to_rgba("0.6", 0.2), ec="0.6", label=f"{VENN_SET_LABELS['D']} (N = {totals['D']})")]
+    handles += [Patch(**set_style(key, 0.3), label=f"{VENN_SET_LABELS[key]} (N = {totals[key]})")
+                for key in layout]
 
     ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 0.02), frameon=False,
-              fontsize=font_params['legend_fontsize'])
-    ax.text(0.99, 0.01, "Region areas approx. $\\propto \\sqrt{N}$", transform=ax.transAxes,
-            ha="right", va="bottom", fontsize=font_params['ticks_fontsize'] - 4, color="0.4")
+              fontsize=font_params['legend_fontsize'], handlelength=3, handleheight=1.4)
 
     ax.set_xlim(donki_center[0] - donki_radius - 0.2, donki_center[0] + donki_radius + 0.2)
     ax.set_ylim(donki_center[1] - donki_radius - 0.2, donki_center[1] + donki_radius + 0.2)
@@ -505,47 +401,18 @@ def make_donki_venn_plot(donki_df, color_dict, font_params, SAVE_PLOT_PAPER_PATH
     plt.savefig(SAVE_PLOT_PAPER_PATH + 'donki_categories_venn.png', bbox_inches='tight')
     plt.close()
 
-    print(f"Venn set totals: {totals}")
-
-    for region in sorted(regions, key=regions.get):
-        if region:
-            print(f"  {region:11s} N={regions[region]:5d}  area={areas[region]:6.2f}  "
-                  f"area/sqrt(N)={areas[region] / np.sqrt(regions[region]):5.2f}  "
-                  f"clearance={clearance[region]:.2f}")
-        else:
-            print(f"  {'DONKI only':11s} N={regions[region]:5d}")
-
     return regions, totals
 
 def cliffs_delta_with_ci(sample_tp, sample_fn, u_statistic, rng, n_bootstrap=4000):
     """
-    Cliff's delta for TP against FN, with a percentile bootstrap interval. Serves `_plot_kde_panel`.
+    Cliff's delta of TP against FN, with a percentile bootstrap interval.
 
-    delta runs from -1 to +1, zero when neither group tends to exceed the other, positive when a
-    randomly drawn TP exceeds a randomly drawn FN more often than the reverse. It is reported
-    beside the p-value because the two groups are very unevenly sized, which makes a p-value
-    reflect the sample sizes as much as the distance between the populations.
+    Positive when a random TP tends to exceed a random FN. Reported beside the p-value because
+    the groups are very unevenly sized. Derived from the Mann-Whitney U so effect size and test
+    agree; `u_statistic` must come from `mannwhitneyu(sample_fn, sample_tp)`, FN first, or the
+    sign flips.
 
-    Derived from the Mann-Whitney statistic rather than recomputed, so the effect size and the
-    test cannot disagree. Like that test it is distribution-free and handles the heavy ties of the
-    integer-degree quantities through midranks, which a mean-based measure such as Cohen's d would
-    not on these skewed, tied samples.
-
-    Parameters
-    ----------
-    sample_tp, sample_fn : array-like
-        The detected and the missed CMEs' values of one quantity.
-    u_statistic : float
-        Must come from `mannwhitneyu(sample_fn, sample_tp)`, FN first, or the sign flips.
-    rng : numpy.random.Generator
-        Resampling stream; shared across panels, so the intervals are reproducible.
-    n_bootstrap : int, default=4000
-        Resamples behind the interval.
-
-    Returns
-    -------
-    tuple of float
-        (delta, 2.5th percentile, 97.5th percentile).
+    Returns (delta, 2.5th percentile, 97.5th percentile).
     """
     pair_count = len(sample_fn) * len(sample_tp)
     delta = 1.0 - 2.0 * u_statistic / pair_count
@@ -564,28 +431,17 @@ def cliffs_delta_with_ci(sample_tp, sample_fn, u_statistic, rng, n_bootstrap=400
 def _overlapping_cme_ids(overlaps_path, overlap_coefficient=0.1, overlap_minutes=80,
                          elongation_separation=helper_functions.ELONGATION_SEPARATION_DEG):
     """
-    Flag the CMEs that shared the HI-1A field with another one closely enough to obscure it.
+    Flag CMEs that shared the HI-1A field with another closely enough to be obscured.
 
-    Kept apart from `_fn_analysis_populations` because the forecast-error figure asks the same
-    question of a different population, and a second copy of the criterion would let the two
-    figures disagree about which CMEs were overlapped.
-
-    Parameters
-    ----------
-    overlaps_path : str
-        Path to DONKI_cme_hi1_overlaps.json.
-    overlap_coefficient : float, default=0.1
-        Least share of position angles a pair must have in common.
-    overlap_minutes : int, default=80
-        Least time a pair must share the field.
-    elongation_separation : float, default=helper_functions.ELONGATION_SEPARATION_DEG
-        Greatest median elongation separation a pair may have, the width of one STRUDL
-        annotation and so the point below which both fronts fall in the same mask.
+    A pair is flagged when it shares at least `overlap_coefficient` of position angles for at
+    least `overlap_minutes`, with a median elongation separation of at most
+    `elongation_separation` (one STRUDL annotation width, below which both fronts fall in the
+    same mask). Shared by the false-negative and forecast-error figures.
 
     Returns
     -------
     dict
-        `overlapping_ids` plus the three criteria and the pair and CME counts.
+        `overlapping_ids`, the three criteria, and the pair and CME counts.
 
     Raises
     ------
@@ -598,13 +454,10 @@ def _overlapping_cme_ids(overlaps_path, overlap_coefficient=0.1, overlap_minutes
         raise RuntimeError(f"{overlaps_path} predates the elongation separation criterion; "
                            "re-run get_hi1a_overlaps in run_pre_fitting_pipeline.py")
 
-    # coerced in case every pair came back null, which leaves an object dtype that cannot be
-    # compared against a float
+    # an all-null column has object dtype, which cannot be compared against a float
     separation = pd.to_numeric(overlaps_df['medianElongationSeparation'], errors='coerce')
 
-    # the separation test runs the other way round: less separation is more obscuring. A pair
-    # that never shared a position angle has NaN separation and fails it, which is correct since
-    # it fails the position angle test too.
+    # a pair that never shared a position angle has NaN separation and fails, as it should
     flagged = ((overlaps_df['medianOverlapCoefficient'] >= overlap_coefficient)
                & (overlaps_df['sharedWindowMinutes'] >= overlap_minutes)
                & (separation <= elongation_separation))
@@ -622,37 +475,23 @@ def _fn_analysis_populations(donki_df, strudl_cmes_path, overlaps_path,
                              overlap_coefficient=0.1, overlap_minutes=80,
                              elongation_separation=helper_functions.ELONGATION_SEPARATION_DEG):
     """
-    Build the detected and missed populations the false-negative analysis compares.
+    Build the detected (TP) and missed (FN) populations of the HI-1A-visible CMEs.
 
-    Both versions of the figure draw from this, so a change of criterion cannot leave them
-    disagreeing about which CMEs were missed. `get_stereo_heeq_lon` goes to JPL Horizons, so this
-    is computed once and handed to both plotting functions through their `prepared` argument.
-
-    Measured on the raw DONKI parameters rather than the ecliptic-corrected ones: the question is
-    what the instrument and the detector saw, not what the CME did in the ecliptic.
-
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`.
-    strudl_cmes_path : str
-        Path to STRUDL_cmes.json, read for the track count and the false positives.
-    overlaps_path, overlap_coefficient, overlap_minutes, elongation_separation
-        Passed to `_overlapping_cme_ids`.
+    Uses the raw DONKI parameters, not the ecliptic-corrected ones, since the question is what
+    the instrument saw. Queries JPL Horizons, so compute once and share.
 
     Returns
     -------
     dict
-        `visible` (the HI-1A population, with `phi`, `phiSigned`, `absLatitude` and
-        `overlapping` added), `populations` with its 'TP' and 'FN' frames,
-        `false_positives`, `n_strudl_tracks`, and the overlap criteria and counts.
+        `visible` (with `phi`, `phiSigned`, `absLatitude` and `overlapping` added),
+        `populations` with 'TP' and 'FN' frames, `false_positives`, `n_strudl_tracks`, and the
+        overlap criteria and counts.
     """
 
     visible = donki_df[donki_df['couldBeInHI1AFov'].fillna(False).astype(bool)].copy()
 
     sta_lon = helper_functions.get_stereo_heeq_lon(list(visible['time21_5']), sc='A')
-    # both are kept: ELCon needs the magnitude, the polar panels need the side. Signed is
-    # positive when the CME apex sits at a lower HEEQ longitude than the spacecraft.
+    # phiSigned is positive when the CME apex sits at a lower HEEQ longitude than STEREO-A
     visible['phi'], visible['phiSigned'] = elevohi_functions.phi_from_longitudes(
         sta_lon, visible['longitude'].to_numpy(float))
     visible['absLatitude'] = visible['latitude'].abs()
@@ -679,8 +518,7 @@ def _fn_analysis_populations(donki_df, strudl_cmes_path, overlaps_path,
 
 
 def _fn_analysis_summary(prepared):
-    """Sample-level part of the false-negative figure's summary, with an empty `panels` dict for
-    `make_strudl_fn_analysis_plot_v2` to fill."""
+    """Population counts and overlap criteria, with an empty `panels` dict for the figure to fill."""
 
     populations = prepared['populations']
 
@@ -695,9 +533,19 @@ def _fn_analysis_summary(prepared):
             'panels': {}}
 
 
+def _format_p(p_value):
+    """p-value in scientific notation without exponent padding, e.g. 5.9e-4."""
+
+    mantissa, exponent = f'{p_value:.1e}'.split('e')
+    return f'{mantissa}e{int(exponent)}'
+
+
+# height above the axes, in axes units, of a legend placed over a panel
+_LEGEND_ABOVE_Y = 0.04
+
+
 def _outline(stroke, lw):
-    """Path effect laying a width-`lw` line over a wider `stroke`, or None for no effect. Serves
-    the false-negative and tracking panels."""
+    """Path effect outlining a width-`lw` line in `stroke`, or None when `stroke` is None."""
 
     return None if stroke is None else [pe.Stroke(linewidth=lw + 1.5, foreground=stroke), pe.Normal()]
 
@@ -705,35 +553,11 @@ def _outline(stroke, lw):
 def _plot_kde_panel(ax, populations, colors, strokes, key, xlabel, unit, clip_display, font_params,
                     rng, annotate=True):
     """
-    Draw the TP and FN distributions of one quantity and test the difference between them.
+    Draw the TP and FN densities of `key` and test their difference.
 
-    Serves `make_strudl_fn_analysis_plot_v2`. Each panel is normalised to its own taller peak, so
-    it shows the two populations against each other and drops the absolute density, which no
-    reader takes off a panel like this.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    populations : dict
-        'TP' and 'FN' frames from `_fn_analysis_populations`.
-    colors, strokes : dict
-        Per population, a fill colour and an outline colour or None.
-    key : str
-        Column to plot.
-    xlabel : str
-        Axis label, mathmode allowed.
-    unit : str
-        Suffix for the median labels.
-    clip_display : bool
-        Cut the upper limit at the 99th percentile, for a quantity with a long tail.
-    font_params : dict
-        Font sizes.
-    rng : numpy.random.Generator
-        Passed to `cliffs_delta_with_ci`. Shared across panels, so the panels must be drawn in a
-        fixed order for the intervals to be reproducible.
-    annotate : bool, default=True
-        False drops the median legend and the statistics box.
+    Both curves share one normalisation, so their relative height survives. `clip_display` cuts
+    the x-axis at the 99th percentile for long-tailed quantities. `rng` is shared across panels,
+    so panels must be drawn in a fixed order for reproducible intervals.
 
     Returns
     -------
@@ -746,12 +570,9 @@ def _plot_kde_panel(ax, populations, colors, strokes, key, xlabel, unit, clip_di
     low = min(v.min() for v in values.values())
     high = max(v.max() for v in values.values())
     pad = 0.1 * (high - low)
-    # a non-negative quantity is not padded into the negatives; a signed one is, since clamping
-    # it would cut off half its distribution
     lower = max(low - pad, 0.0) if low >= 0.0 else low - pad
     x_grid = np.linspace(lower, high + pad, 400)
 
-    # one divisor for both curves, so their relative height survives the normalisation
     curves = {cls: gaussian_kde(values[cls])(x_grid) for cls in ('TP', 'FN')}
     peak = max(curve.max() for curve in curves.values())
 
@@ -766,16 +587,9 @@ def _plot_kde_panel(ax, populations, colors, strokes, key, xlabel, unit, clip_di
     u_statistic, p_value = mannwhitneyu(values['FN'], values['TP'], alternative='two-sided')
     delta, delta_low, delta_high = cliffs_delta_with_ci(values['TP'], values['FN'],
                                                         u_statistic, rng)
-    if annotate:
-        ax.text(0.97, 0.04,
-                f'$\\delta$ = {delta:+.2f} [{delta_low:+.2f}, {delta_high:+.2f}]'
-                f'\n$p$ = {p_value:.2g}',
-                transform=ax.transAxes, ha='right', va='bottom',
-                fontsize=font_params['legend_fontsize'] - 3,
-                bbox=dict(boxstyle='round', fc=(1.0, 1.0, 1.0, 0.65), ec=(0.7, 0.7, 0.7, 0.65)))
 
     ax.set_xlabel(xlabel, fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('Normalised density', fontsize=font_params['label_fontsize'])
+    ax.set_ylabel('Normalized density', fontsize=font_params['label_fontsize'])
     ax.tick_params(labelsize=font_params['ticks_fontsize'])
     ax.set_ylim(0.0, 1.05)
     upper = high + pad
@@ -783,7 +597,10 @@ def _plot_kde_panel(ax, populations, colors, strokes, key, xlabel, unit, clip_di
         upper = min(upper, np.percentile(np.concatenate(list(values.values())), 99))
     ax.set_xlim(lower, upper)
     if annotate:
-        ax.legend(fontsize=font_params['legend_fontsize'] - 4, loc='upper right', frameon=False)
+        # zero padding puts the first handle on the axes edge
+        ax.legend(fontsize=font_params['annotation_fontsize'], loc='lower left',
+                  bbox_to_anchor=(0.0, 1.0 + _LEGEND_ABOVE_Y), ncol=1, frameon=False,
+                  handlelength=1.5, columnspacing=1.0, borderpad=0.0, borderaxespad=0.0)
     ax.spines[['top', 'right']].set_visible(False)
 
     return {'median_tp': float(np.median(values['TP'])), 'median_fn': float(np.median(values['FN'])),
@@ -791,24 +608,9 @@ def _plot_kde_panel(ax, populations, colors, strokes, key, xlabel, unit, clip_di
             'delta': delta, 'delta_ci_low': delta_low, 'delta_ci_high': delta_high}
 
 
-def _plot_overlap_panel(ax, populations, colors, strokes, font_params, annotate=True):
+def _unadjusted_overlap_odds(populations):
     """
-    Draw how often each population shared the field with an obscuring CME, and test the difference.
-
-    Serves `make_strudl_fn_analysis_plot_v2`.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    populations : dict
-        'TP' and 'FN' frames from `_fn_analysis_populations`, carrying `overlapping`.
-    colors, strokes : dict
-        Per population, a fill colour and an outline colour or None.
-    font_params : dict
-        Font sizes.
-    annotate : bool, default=True
-        False drops the statistics box.
+    Detection odds of overlapping against non-overlapping CMEs, without adjustment.
 
     Returns
     -------
@@ -816,84 +618,210 @@ def _plot_overlap_panel(ax, populations, colors, strokes, font_params, annotate=
         The four cell counts, the conditional odds ratio with its interval, and Fisher's exact `p`.
     """
 
-    groups = ['Overlapping', 'Not overlapping']
-    positions = np.arange(len(groups))
-    width = 0.35
-    contingency = {}
-
-    for i, cls in enumerate(('FN', 'TP')):
-        flags = populations[cls]['overlapping'].to_numpy()
-        counts = np.array([int(flags.sum()), int((~flags).sum())])
-        contingency[cls] = counts
-        bars = ax.bar(positions + (i - 0.5) * width, 100 * counts / counts.sum(), width,
-                      color=colors[cls], edgecolor=strokes[cls], lw=0.0 if strokes[cls] is None else 1.0)
-        for bar, count in zip(bars, counts):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + 1, f'n={count}',
-                    ha='center', va='bottom', fontsize=font_params['ticks_fontsize'] - 2)
-
-    table = [list(contingency['TP']), list(contingency['FN'])]
+    counts = {cls: (int(populations[cls]['overlapping'].sum()),
+                    int((~populations[cls]['overlapping'].astype(bool)).sum()))
+              for cls in ('TP', 'FN')}
+    table = [list(counts['TP']), list(counts['FN'])]
     _, p_value = fisher_exact(table)
     # the conditional estimate and its exact interval are the pair that matches Fisher's exact p
-    odds_ratio_result = conditional_odds_ratio(table)
-    odds_ratio_ci = odds_ratio_result.confidence_interval(0.95)
-    if annotate:
-        ax.text(0.97, 0.97,
-                f'OR = {odds_ratio_result.statistic:.2f} '
-                f'[{odds_ratio_ci.low:.2f}, {odds_ratio_ci.high:.2f}]\n$p$ = {p_value:.2g}',
-                transform=ax.transAxes, ha='right', va='top',
-                fontsize=font_params['legend_fontsize'] - 3,
-                bbox=dict(boxstyle='round', fc=(1.0, 1.0, 1.0, 0.65), ec=(0.7, 0.7, 0.7, 0.65)))
+    result = conditional_odds_ratio(table)
+    interval = result.confidence_interval(0.95)
 
-    ax.set_xticks(positions)
-    ax.set_xticklabels(groups, fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('Fraction of events [%]', fontsize=font_params['label_fontsize'])
-    ax.tick_params(labelsize=font_params['ticks_fontsize'])
-    ax.set_ylim(0, 122)
-    ax.set_yticks(np.arange(0, 101, 20))
-    ax.spines[['top', 'right']].set_visible(False)
-
-    return {'tp_overlapping': int(contingency['TP'][0]), 'tp_not_overlapping': int(contingency['TP'][1]),
-            'fn_overlapping': int(contingency['FN'][0]), 'fn_not_overlapping': int(contingency['FN'][1]),
-            'odds_ratio': float(odds_ratio_result.statistic),
-            'odds_ratio_ci_low': float(odds_ratio_ci.low),
-            'odds_ratio_ci_high': float(odds_ratio_ci.high), 'p': float(p_value)}
+    return {'tp_overlapping': counts['TP'][0], 'tp_not_overlapping': counts['TP'][1],
+            'fn_overlapping': counts['FN'][0], 'fn_not_overlapping': counts['FN'][1],
+            'odds_ratio': float(result.statistic), 'odds_ratio_ci_low': float(interval.low),
+            'odds_ratio_ci_high': float(interval.high), 'p': float(p_value)}
 
 
-def _enlarged_fonts(font_params, by=2):
-    """Font sizes `by` steps up, for the two multi-panel figures. Returns a copy, so the shared
-    `font_params` built in __main__ keeps the sizes the other figures were tuned at."""
+# (model term, forest-plot label) of the continuous quantities, scaled per interquartile range
+_DETECTION_MODEL_COVARIATES = (('log_speed', 'Speed'), ('half_width', 'Half-width'),
+                               ('abs_latitude', '|Latitude|'))
+# sum coding compares each separation bin with the average bin, the model's analogue of the
+# bin-against-the-rest odds ratios in panel (c)
+_SEPARATION_TERM = 'C(separation_bin, Sum)'
+_DETECTION_MODEL_TERMS = ('overlap', 'log_speed', 'half_width', 'abs_latitude', _SEPARATION_TERM)
 
-    return {name: size + by for name, size in font_params.items()}
 
-
-def _population_legend(fig, populations, colors, strokes, font_params, y=0.99):
+def _detection_model(visible, separation_bins):
     """
-    Add the figure-wide key naming each population and its size.
+    Fit detection against overlap and the quantities of panels (a) to (d) in one logistic model.
 
-    Serves `make_strudl_fn_analysis_plot_v2`. One legend for the whole figure leaves each panel's
-    own legend free for what differs between panels, which is the median of each distribution.
-
-    Parameters
-    ----------
-    fig : matplotlib.figure.Figure
-        Figure to add the legend to.
-    populations : dict
-        'TP' and 'FN' frames, read for their sizes.
-    colors, strokes : dict
-        Per population, a fill colour and an outline colour or None.
-    font_params : dict
-        Font sizes.
-    y : float, default=0.99
-        Figure-coordinate top edge of the legend.
+    Speed enters as its logarithm because it is right-skewed. Signed separation enters in the
+    bins of panel (c); CMEs in its sparse bins are left out, as in its homogeneity test. A refit
+    with spline speed and half-width checks that the overlap odds ratio does not hinge on linear
+    effects.
 
     Returns
     -------
-    matplotlib.legend.Legend
+    dict
+        Adjusted `overlap` odds ratio, interval and likelihood-ratio `p`; per-IQR odds ratios of
+        each continuous covariate; per non-sparse bin of `separation_bins`, its odds ratio
+        against the average bin; the separation likelihood-ratio `p`; and `overlap_spline`.
     """
+
+    edges = np.array([b['low'] for b in separation_bins] + [separation_bins[-1]['high']])
+    phi = visible['phiSigned'].to_numpy(float)
+    # side='right' with a clip puts phi = +180 in the last bin, as np.histogram does in panel (c)
+    separation_bin = np.clip(np.searchsorted(edges, phi, side='right') - 1, 0, len(separation_bins) - 1)
+    kept = ~np.array([separation_bins[i]['sparse'] for i in separation_bin])
+
+    data = pd.DataFrame({'detected': visible['associatedStrudlID'].notna().astype(int).to_numpy(),
+                         'overlap': visible['overlapping'].astype(int).to_numpy(),
+                         'log_speed': np.log(visible['speed'].to_numpy(float)),
+                         'half_width': visible['halfAngle'].to_numpy(float),
+                         'abs_latitude': visible['absLatitude'].to_numpy(float),
+                         'separation_bin': separation_bin})[kept]
+
+    def fit(terms):
+        return smf.logit('detected ~ ' + ' + '.join(terms), data).fit(disp=0)
+
+    full = fit(_DETECTION_MODEL_TERMS)
+
+    def likelihood_ratio_p(dropped):
+        reduced = fit([term for term in _DETECTION_MODEL_TERMS if term not in dropped])
+        return float(chi2_dist.sf(2 * (full.llf - reduced.llf), full.df_model - reduced.df_model))
+
+    def odds_ratio(result, contrast, scale=1.0):
+        test = result.t_test(contrast)
+        low, high = np.asarray(test.conf_int()).ravel()
+        return {'odds_ratio': float(np.exp(scale * np.asarray(test.effect).item())),
+                'ci_low': float(np.exp(scale * low)), 'ci_high': float(np.exp(scale * high))}
+
+    # sum coding drops the last bin, whose effect is minus the sum of the others
+    levels = sorted(data['separation_bin'].unique())
+    names = [name for name in full.params.index if name.startswith(_SEPARATION_TERM)]
+    separation = []
+    for level in levels:
+        contrast = pd.Series(0.0, index=full.params.index)
+        if level == levels[-1]:
+            contrast[names] = -1.0
+        else:
+            contrast[f'{_SEPARATION_TERM}[S.{level}]'] = 1.0
+        separation.append({'low': separation_bins[level]['low'],
+                           'high': separation_bins[level]['high'],
+                           **odds_ratio(full, contrast.to_numpy()[None, :])})
+
+    spline = smf.logit('detected ~ overlap + cr(log_speed, df=3) + cr(half_width, df=3) + '
+                       f'abs_latitude + {_SEPARATION_TERM}', data).fit(disp=0)
+
+    return {'overlap': {**odds_ratio(full, 'overlap'), 'p': likelihood_ratio_p(['overlap'])},
+            'covariates': {term: {**odds_ratio(full, term, np.subtract(
+                                      *np.percentile(data[term], [75, 25]))),
+                                  'p': likelihood_ratio_p([term])}
+                           for term, _ in _DETECTION_MODEL_COVARIATES},
+            'separation': separation,
+            'separation_p': likelihood_ratio_p([_SEPARATION_TERM]),
+            'overlap_spline': odds_ratio(spline, 'overlap'),
+            'n': int(len(data)), 'n_detected': int(data['detected'].sum()),
+            'n_sparse_dropped': int((~kept).sum())}
+
+
+def _signed_degrees(angle):
+    """An angle in whole degrees with an explicit sign, except for zero."""
+
+    return '0°' if angle == 0 else f'{angle:+.0f}°'
+
+
+def _bracket_below_ticks(ax, x_start, x_end, label, tick_labels, font_params, gap=0.04,
+                         height=0.03):
+    """Label the columns from `x_start` to `x_end` with a bracket below their `tick_labels`."""
+
+    fig = ax.figure
+    fig.canvas.draw()
+    to_axes = ax.transAxes.inverted()
+    bottom = min(to_axes.transform(t.get_window_extent(fig.canvas.get_renderer()))[0, 1]
+                 for t in tick_labels)
+    y = bottom - gap
+    ax.plot([x_start, x_start, x_end, x_end], [y + height, y, y, y + height], color='black',
+            lw=1.0, transform=ax.get_xaxis_transform(), clip_on=False)
+    ax.text(0.5 * (x_start + x_end), y - 0.5 * gap, label, ha='center', va='top',
+            transform=ax.get_xaxis_transform(), fontsize=font_params['label_fontsize'])
+
+
+def _plot_overlap_panel(ax, prepared, separation_bins, color_dict, font_params, annotate=True):
+    """
+    Draw the detection odds ratio of overlap, unadjusted and adjusted, beside the model's covariates
+    and the separation bins of panel (c).
+
+    Returns
+    -------
+    dict
+        `_unadjusted_overlap_odds` plus `adjusted`, the result of `_detection_model`.
+    """
+
+    summary = _unadjusted_overlap_odds(prepared['populations'])
+    model = _detection_model(prepared['visible'], separation_bins)
+    summary['adjusted'] = model
+
+    dark = color_dict['geosphere_midnight_green']
+    columns = [('Overlap (unadjusted)', summary['odds_ratio'], summary['odds_ratio_ci_low'],
+                summary['odds_ratio_ci_high']),
+               ('Overlap (adjusted)', model['overlap']['odds_ratio'], model['overlap']['ci_low'],
+                model['overlap']['ci_high'])]
+    columns += [(f'{label} (per IQR)', model['covariates'][term]['odds_ratio'],
+                 model['covariates'][term]['ci_low'], model['covariates'][term]['ci_high'])
+                for term, label in _DETECTION_MODEL_COVARIATES]
+
+    fitted = {(b['low'], b['high']): b for b in model['separation']}
+    n_factors = len(columns)
+    for b in separation_bins:
+        label = f"{_signed_degrees(b['low'])} to {_signed_degrees(b['high'])}"
+        estimate = fitted.get((b['low'], b['high']))
+        columns.append((label, *((estimate['odds_ratio'], estimate['ci_low'], estimate['ci_high'])
+                                 if estimate else (None, None, None))))
+
+    # an empty slot sets the separation bins apart from the other factors
+    positions = np.array([i if i < n_factors else i + 1 for i in range(len(columns))])
+    for i, (x, (_, value, low, high)) in enumerate(zip(positions, columns)):
+        if value is None:
+            ax.text(x, 1.0, 'sparse', ha='center', va='center', rotation=90, color='0.5',
+                    fontsize=font_params['annotation_fontsize'])
+            continue
+        ax.plot([x, x], [low, high], color=dark, lw=1.5)
+        overlap_column = i < 2
+        ax.plot(x, value, 'D' if overlap_column else 'o', ms=12 if overlap_column else 13,
+                markerfacecolor=color_dict['geosphere_midnight_green_40'], markeredgecolor=dark,
+                markeredgewidth=1.5)
+
+    ax.axhline(1.0, color='0.5', ls='--', lw=1.0, zorder=0)
+    ax.axvline(n_factors, color='0.8', lw=1.0, zorder=0)
+
+    ax.set_yscale('log')
+    powers = np.arange(-3, 3)
+    ax.set_yticks(2.0 ** powers)
+    ax.set_yticklabels(['1' if p == 0 else (f'{2 ** p:g}' if p > 0 else f'1/{2 ** -p:g}')
+                        for p in powers])
+    ax.minorticks_off()
+    ax.set_ylim(2.0 ** -3.3, 2.0 ** 2.6)
+    ax.set_xticks(positions)
+    ax.set_xticklabels([column[0] for column in columns], rotation=35, ha='right',
+                       rotation_mode='anchor', fontsize=font_params['ticks_fontsize'])
+    ax.set_xlim(positions[0] - 0.6, positions[-1] + 0.6)
+    ax.set_ylabel('Detection Odds Ratio', fontsize=font_params['label_fontsize'])
+    ax.tick_params(axis='y', labelsize=font_params['ticks_fontsize'])
+    ax.spines[['top', 'right']].set_visible(False)
+    _bracket_below_ticks(ax, positions[n_factors], positions[-1], 'CME–STEREO-A separation $\\phi$',
+                         ax.get_xticklabels()[n_factors:], font_params)
+
+    return summary
+
+
+# every figure is printed at the full text width of the paper, about 17 cm
+PRINT_WIDTH_IN = 6.7
+
+
+def _fonts_for_width(font_params, width_in):
+    """Copy of `font_params`, given in printed points, scaled for a figure `width_in` inches wide."""
+
+    return {name: size * width_in / PRINT_WIDTH_IN for name, size in font_params.items()}
+
+
+def _population_legend(fig, populations, colors, strokes, font_params, y=0.99):
+    """Add a figure-wide legend naming each population and its size."""
 
     handles = [Patch(facecolor=colors[cls], edgecolor=strokes[cls],
                      lw=0.0 if strokes[cls] is None else 1.0,
-                     label=f'{cls}, N={len(populations[cls])}')
+                     label=f'{cls} (N = {len(populations[cls])})')
                for cls in ('TP', 'FN')]
 
     return fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, y), ncol=2,
@@ -902,52 +830,40 @@ def _population_legend(fig, populations, colors, strokes, font_params, y=0.99):
 
 def _place_panel_letters(fig, panels, font_params, pad=0.012):
     """
-    Label panels in figure coordinates, aligned by row and column.
+    Label (axes, letter) pairs in figure coordinates, aligned by row and by first grid column.
 
-    Serves `make_strudl_fn_analysis_plot_v2` and `make_forecast_error_plot`. Letters placed in each
-    panel's own axes coordinates land wherever the axes happen to sit, and a square polar axes
-    inset in a wider cell starts further right than a rectangular one above it; one anchor per
-    group of panels puts them on a common line.
-
-    Positions are read straight from the axes, which holds because neither caller uses a layout
-    engine that would move them afterwards, and bbox_inches='tight' crops without shifting.
-
-    Parameters
-    ----------
-    fig : matplotlib.figure.Figure
-        Figure to write into.
-    panels : iterable of tuple
-        (axes, letter) pairs.
-    font_params : dict
-        Font sizes.
-    pad : float, default=0.012
-        Figure-coordinate gap between a panel's top edge and its letter.
+    Per-axes placement would misalign a square polar panel against a rectangular one above it.
+    Positions are read from the axes directly, which holds only because no layout engine moves
+    them afterwards. A legend or text above an axes raises its row's letters clear of it.
     """
 
-    boxes = [(ax.get_position(), letter) for ax, letter in panels]
+    renderer = fig.canvas.get_renderer()
 
-    def column(box):
-        centre = 0.5 * (box.x0 + box.x1)
-        return 'left' if centre < 0.45 else ('right' if centre > 0.55 else 'middle')
+    def top(ax):
+        above = [artist for artist in [ax.get_legend(), *ax.texts] if artist is not None]
+        return max([ax.get_position().y1] +
+                   [artist.get_window_extent(renderer).transformed(fig.transFigure.inverted()).y1
+                    for artist in above])
 
-    # one left edge per column and one top per row, shared by every panel in them
+    boxes = [(ax.get_position(), top(ax), ax.get_subplotspec().colspan.start, letter)
+             for ax, letter in panels]
+
     left_edge = {}
-    for box, _ in boxes:
-        key = column(box)
-        left_edge[key] = min(left_edge.get(key, box.x0), box.x0)
+    for box, _, column, _ in boxes:
+        left_edge[column] = min(left_edge.get(column, box.x0), box.x0)
 
     top_edge = {}
-    for box, _ in boxes:
+    for box, panel_top, _, _ in boxes:
         key = round(box.y1, 2)
-        top_edge[key] = max(top_edge.get(key, box.y1), box.y1)
+        top_edge[key] = max(top_edge.get(key, panel_top), panel_top)
 
-    for box, letter in boxes:
-        fig.text(left_edge[column(box)], top_edge[round(box.y1, 2)] + pad, f'({letter})',
+    for box, _, column, letter in boxes:
+        fig.text(left_edge[column], top_edge[round(box.y1, 2)] + pad, f'({letter})',
                  va='bottom', ha='left', fontweight='bold',
-                 fontsize=font_params['label_fontsize'])
+                 fontsize=font_params['heading_fontsize'])
 
 
-# the geometry of the two polar panels, in units of the radius of the wedge ring's outer edge
+# polar panel geometry, in units of the wedge ring's outer radius
 _R_SUN = 0.30
 _R_RING_INNER = 0.42
 _R_RING_WIDTH = 0.58
@@ -956,21 +872,7 @@ _R_LIMIT = 1.15
 
 
 def detection_odds_colormap(color_dict):
-    """
-    Build the diverging colormap the detection-odds wedges are painted on.
-
-    Serves `make_strudl_fn_analysis_plot_v2`. The midpoint is neutral grey, so an odds ratio of one
-    reads as the absence of a difference rather than as a value of its own.
-
-    Parameters
-    ----------
-    color_dict : dict
-        Palette built in __main__.
-
-    Returns
-    -------
-    matplotlib.colors.LinearSegmentedColormap
-    """
+    """Diverging colormap for the detection-odds wedges, neutral grey at an odds ratio of one."""
 
     return LinearSegmentedColormap.from_list(
         'detection_odds',
@@ -981,35 +883,17 @@ def binned_detection_odds(populations, key, edges, min_expected_detections=5.0):
     """
     Odds that STRUDL detected a CME in each bin of `key`, against the rest of the sample.
 
-    Each bin is scored on the table [[tp_in, fn_in], [tp_out, fn_out]], so an odds ratio above one
-    means the detected fraction inside the bin exceeds the fraction everywhere else.
-
-    Parameters
-    ----------
-    populations : dict
-        'TP' and 'FN' frames from `_fn_analysis_populations`.
-    key : str
-        Column to bin.
-    edges : array-like
-        Bin edges, from `_detection_bin_edges`.
-    min_expected_detections : float, default=5.0
-        A bin expected to hold fewer detections than this is flagged `sparse` and left uncoloured
-        and untested. Such a ratio is limited by its smallest cell, which is the detection count:
-        a bin expecting one detection moves by a factor of two on a single event, however many
-        CMEs went into it. The cut is on the expected count under the overall detection rate, not
-        the observed one, so the rule cannot see the result it decides on; gating on observed
-        detections would remove the very bins the figure exists to show. Five is Cochran's rule of
-        thumb, binding for the asymptotic `detection_homogeneity_test` and borrowed here so that
-        the coloured and the tested bins are the same set.
+    Each bin is scored on [[tp_in, fn_in], [tp_out, fn_out]]. A bin expecting fewer than
+    `min_expected_detections` detections under the overall rate is flagged `sparse` and left
+    uncoloured. The cut uses expected, not observed, counts so it cannot see the result it
+    gates. Five is Cochran's rule for the chi-squared test in `detection_homogeneity_test`.
 
     Returns
     -------
     list of dict
-        One record per bin: `low`, `high`, `nTp`, `nFn`, `expectedTp`, the conditional `oddsRatio`
-        with `ciLow`/`ciHigh`, `p`, `sparse`, and `oddsRatioPlot`. The last is what the wedges are
-        painted with: the conditional estimate collapses to zero in a bin with no detection, and
-        zero has no logarithm and so no colour, so this one adds the Haldane-Anscombe half to every
-        cell and stays finite. NaN in an empty bin, which has no odds either way.
+        Per bin: `low`, `high`, `nTp`, `nFn`, `expectedTp`, the conditional `oddsRatio` with
+        `ciLow`/`ciHigh`, `p`, `sparse`, and `oddsRatioPlot`. The last adds the Haldane-Anscombe
+        half to every cell so a bin with no detection still has a finite log for colouring.
 
     Raises
     ------
@@ -1038,8 +922,7 @@ def binned_detection_odds(populations, key, edges, min_expected_detections=5.0):
         odds_ratio_result = conditional_odds_ratio(table)
         odds_ratio_ci = odds_ratio_result.confidence_interval(0.95)
 
-        # NaN rather than the correction alone, which in an empty bin would give the ratio of the
-        # two population sizes and say nothing about the bin
+        # in an empty bin the correction alone would give the ratio of the population sizes
         corrected = (float('nan') if tp_in + fn_in == 0 else
                      ((tp_in + 0.5) * (fn_out + 0.5)) / ((fn_in + 0.5) * (tp_out + 0.5)))
 
@@ -1058,27 +941,14 @@ def binned_detection_odds(populations, key, edges, min_expected_detections=5.0):
 
 def detection_homogeneity_test(bins):
     """
-    Test whether the detected fraction depends on the binned quantity at all.
+    Chi-squared test of whether the detected fraction varies across the non-sparse bins.
 
-    One chi-squared test over every non-sparse bin at once, so the quantity gets a single statement
-    rather than one borderline p-value per wedge. Sparse bins are excluded because this test, unlike
-    the exact per-bin statistics, is asymptotic and misstates its p-value on thin bins.
-
-    Parameters
-    ----------
-    bins : list of dict
-        Records from `binned_detection_odds`.
-
-    Returns
-    -------
-    tuple
-        (chi2, p, dof), all NaN and dof 0 where fewer than two bins survive the cut.
+    Returns (chi2, p, dof), all NaN and dof 0 when fewer than two bins remain.
     """
 
     table = np.array([[b['nTp'], b['nFn']] for b in bins if not b['sparse']], dtype=float)
 
-    # an empty bin is an all-zero row, whose expected frequencies the test cannot divide by. No
-    # positive threshold admits one, but the test must not depend on the threshold to stay valid.
+    # all-zero rows break the expected frequencies; drop them whatever the sparsity threshold
     if table.size:
         table = table[table.sum(axis=1) > 0]
 
@@ -1092,22 +962,9 @@ def detection_homogeneity_test(bins):
 
 def _check_bin_width(bin_width_deg):
     """
-    Reject a bin width that does not divide 360 and 180 deg exactly.
+    Raise ValueError unless `bin_width_deg` divides both 360 and 180 exactly.
 
-    Serves `make_strudl_fn_analysis_plot_v2` and `detection_bin_width_sensitivity`, so no width can
-    be admitted to one and refused by the other. A bin straddling +-180 deg of separation or a pole
-    is not a bin of anything: the quantity is continuous across that edge, the histogram is not, so
-    the events either side would be counted apart.
-
-    Parameters
-    ----------
-    bin_width_deg : float
-        Candidate width.
-
-    Raises
-    ------
-    ValueError
-        If the width divides either span inexactly.
+    A bin straddling +-180 deg of separation or a pole would split one continuous range in two.
     """
 
     for span in (360.0, 180.0):
@@ -1117,43 +974,26 @@ def _check_bin_width(bin_width_deg):
 
 
 def _detection_bin_edges(bin_width_deg):
-    """Signed-separation and latitude bin edges of one width, as (phiSigned, latitude). Shared by
-    `make_strudl_fn_analysis_plot_v2` and `detection_bin_width_sensitivity`, so the scan bins
-    exactly as the figure does."""
+    """Signed-separation and latitude bin edges, as (phiSigned, latitude)."""
 
     return (np.linspace(-180.0, 180.0, int(round(360.0 / bin_width_deg)) + 1),
             np.linspace(-90.0, 90.0, int(round(180.0 / bin_width_deg)) + 1))
 
 
 def detection_bin_width_sensitivity(populations, widths=(15.0, 20.0, 30.0, 45.0, 60.0),
-                                    min_expected_detections=5.0, verbose=True):
+                                    min_expected_detections=5.0, verbose=False):
     """
-    Repeat `detection_homogeneity_test` across bin widths, so the choice of width is visible.
+    Repeat `detection_homogeneity_test` across bin widths.
 
-    The width is a decision the test is not indifferent to: a narrow binning resolves more
-    structure but pushes more bins under the expected-count threshold, where they are dropped and
-    left uncoloured, while a wide one tests nearly everything at coarser resolution. Both the
-    p-value and the CMEs behind it move accordingly, so the claim to quote is whether the structure
-    holds across the row, not what it reaches at any one width.
-
-    Parameters
-    ----------
-    populations : dict
-        'TP' and 'FN' frames from `_fn_analysis_populations`.
-    widths : tuple of float, default=(15.0, 20.0, 30.0, 45.0, 60.0)
-        Bin widths to scan; each must pass `_check_bin_width`.
-    min_expected_detections : float, default=5.0
-        Passed to `binned_detection_odds`.
-    verbose : bool, default=True
-        Print the scan as a table.
+    Narrow bins resolve more structure but drop more sparse bins from the test, so the result
+    to quote is whether the structure holds across widths.
 
     Returns
     -------
     dict
-        One list per quantity, 'phiSigned' and 'latitude', with a record per width: `bin_width_deg`,
-        `chi2`, `dof`, `p`, `n_bins`, `n_sparse`, `n_discarded` and `discarded_deg`. `n_discarded`
-        is the CMEs the threshold removed from the test, the cost of a narrow binning and the
-        quantity to argue a width from, since it can be read without looking at a p-value.
+        Per quantity ('phiSigned', 'latitude'), one record per width: `bin_width_deg`, `chi2`,
+        `dof`, `p`, `n_bins`, `n_sparse`, `n_discarded` (CMEs dropped as sparse) and
+        `discarded_deg`.
     """
 
     scan = {'phiSigned': [], 'latitude': []}
@@ -1185,33 +1025,17 @@ def detection_bin_width_sensitivity(populations, widths=(15.0, 20.0, 30.0, 45.0,
 
 
 def _draw_sun_disc(ax, color_dict):
-    """Draw the Sun at the centre of a polar panel. Serves both polar panel plotters."""
+    """Draw the Sun at the centre of a polar panel."""
 
     theta = np.linspace(-np.pi, np.pi, 181)
-    # a polygon closed over a full turn seams across the disc, so the fill carries no edge and the
-    # rim is a constant-radius arc of its own
+    # a polygon closed over a full turn seams across the disc, so the rim is drawn separately
     ax.fill_between(theta, 0.0, _R_SUN, color=color_dict['geosphere_yellow'], lw=0.0, zorder=3)
     ax.plot(theta, np.full_like(theta, _R_SUN), color=color_dict['geosphere_orange'], lw=1.2,
             zorder=4)
 
 
 def _draw_odds_wedges(ax, bins, cmap, norm):
-    """
-    Draw one wedge per bin as a ring around the Sun, coloured by its odds of detection.
-
-    Serves both polar panel plotters. Sparse bins are drawn grey and hatched rather than coloured.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Polar axes to draw into.
-    bins : list of dict
-        Records from `binned_detection_odds`.
-    cmap : matplotlib.colors.Colormap
-        From `detection_odds_colormap`.
-    norm : matplotlib.colors.Normalize
-        Maps log2 of the odds ratio onto `cmap`.
-    """
+    """Draw one wedge per bin, coloured by log2 odds ratio; sparse bins grey and hatched."""
 
     centres = np.deg2rad([0.5 * (b['low'] + b['high']) for b in bins])
     widths = np.deg2rad([b['high'] - b['low'] for b in bins])
@@ -1221,37 +1045,23 @@ def _draw_odds_wedges(ax, bins, cmap, norm):
     wedges = ax.bar(centres, height=_R_RING_WIDTH, width=widths, bottom=_R_RING_INNER,
                     color=facecolors, edgecolor='white', lw=0.6, zorder=2)
 
-    # a hatch takes the edge colour, so a sparse wedge needs a darker edge of its own
+    # a hatch takes the edge colour, so a sparse wedge needs a darker edge
     for wedge, record in zip(wedges, bins):
         if record['sparse']:
             wedge.set_hatch('///')
             wedge.set_edgecolor('0.45')
 
 
-# past this many bin boundaries on one panel, only every second one is labelled
 _MAX_POLAR_TICK_LABELS = 12
 
 
 def _bin_edge_ticks(bins, full_turn):
     """
-    Angular ticks of a polar panel, taken from the bin boundaries the wedges are drawn on.
+    Angular ticks on the bin boundaries, as (ticks, labelled flag per tick).
 
-    Serves both polar panel plotters, so every label sits on a wedge boundary whatever width the
-    bins were built at.
-
-    Parameters
-    ----------
-    bins : list of dict
-        Records from `binned_detection_odds`.
-    full_turn : bool
-        True drops the last boundary, which is the first one seen again from the other side.
-
-    Returns
-    -------
-    tuple
-        (ticks, labelled), the second a flag per tick. Past `_MAX_POLAR_TICK_LABELS` boundaries
-        only every second one is labelled, counted out from the boundary nearest zero so that the
-        panel's reference direction keeps its label.
+    `full_turn` drops the last boundary, which repeats the first. Past _MAX_POLAR_TICK_LABELS
+    ticks only every second one is labelled, counted from the tick nearest zero so the reference
+    direction keeps its label.
     """
 
     ticks = np.array([b['low'] for b in bins] + ([] if full_turn else [bins[-1]['high']]))
@@ -1262,37 +1072,23 @@ def _bin_edge_ticks(bins, full_turn):
 
 
 def _finish_polar_panel(ax, font_params):
-    """Set the radial axis and clear the spines of a polar panel. Serves both polar panel
-    plotters."""
+    """Set the radial limits and hide the spines and grid of a polar panel."""
 
     ax.set_ylim(0.0, _R_LIMIT)
     ax.set_yticks([])
-    # cleared by colour rather than by visibility, which a polar axes recomputes as it draws
+    # hidden by colour, since a polar axes recomputes spine visibility as it draws
     for spine in ax.spines.values():
         spine.set_color('none')
     ax.grid(False)
-    ax.tick_params(axis='x', labelsize=font_params['ticks_fontsize'] - 2, pad=2)
+    ax.tick_params(axis='x', labelsize=font_params['ticks_fontsize'], pad=2)
 
 
 def plot_separation_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
     """
-    Draw where around STEREO-A the CMEs sit, seen from solar north.
+    Draw the detection odds by signed separation from STEREO-A, viewed from solar north.
 
-    Serves `make_strudl_fn_analysis_plot_v2`. The polar angle is the signed separation
-    phi = wrap180(sta_lon - cme_lon), zero along the Sun-STEREO-A line and growing clockwise on the
-    page, which puts HEEQ longitude growing counter-clockwise: the sense of a view down from solar
-    north.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Full-turn polar axes to draw into.
-    bins : list of dict
-        Records from `binned_detection_odds` over 'phiSigned'.
-    cmap, norm : Colormap, Normalize
-        Passed to `_draw_odds_wedges`.
-    color_dict, font_params : dict
-        Palette and font sizes.
+    The angle is phi = wrap180(sta_lon - cme_lon), zero along the Sun-STEREO-A line and growing
+    clockwise, so HEEQ longitude grows counter-clockwise.
     """
 
     ax.set_theta_zero_location('S')
@@ -1303,8 +1099,7 @@ def plot_separation_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
 
     ax.plot([0.0], [_R_SPACECRAFT], marker='^', ms=14, color='black', clip_on=False, zorder=4)
 
-    # wrapped onto [0, 360): a negative tick widens the axis past a full turn and the ring then
-    # wraps over itself
+    # wrapped onto [0, 360): a negative tick widens the axis past a full turn
     ticks, labelled = _bin_edge_ticks(bins, full_turn=True)
     labels = [('STEREO-A' if t == 0.0 else
                ('±180°' if t == -180.0 else f'{t:+.0f}°')) if show else ''
@@ -1316,22 +1111,9 @@ def plot_separation_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
 
 def plot_latitude_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
     """
-    Draw the latitudes of the CMEs, seen edge-on.
+    Draw the detection odds by latitude, seen edge-on with north up.
 
-    Serves `make_strudl_fn_analysis_plot_v2`. The polar angle is the DONKI latitude, north up.
-    Only one limb is drawn: a band of constant latitude falls on both limbs of an edge-on view as
-    mirror images, so the second carries nothing the first does not.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Polar axes to draw into; cut to a [-90, 90] deg sector here.
-    bins : list of dict
-        Records from `binned_detection_odds` over 'latitude'.
-    cmap, norm : Colormap, Normalize
-        Passed to `_draw_odds_wedges`.
-    color_dict, font_params : dict
-        Palette and font sizes.
+    Only one limb is drawn, since the other would be its mirror image.
     """
 
     ax.set_theta_zero_location('E')
@@ -1344,8 +1126,7 @@ def plot_latitude_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
     _draw_odds_wedges(ax, bins, cmap, norm)
     _draw_sun_disc(ax, color_dict)
 
-    # signed ticks here, unlike the separation panel: inside a sector the wrapped
-    # angles would fall outside the limits and widen it again
+    # signed, unlike the separation panel: wrapped angles would fall outside the sector
     ticks, labelled = _bin_edge_ticks(bins, full_turn=False)
     labels = [('0°' if t == 0.0 else f'{t:+.0f}°') if show else ''
               for t, show in zip(ticks, labelled)]
@@ -1354,66 +1135,33 @@ def plot_latitude_polar_panel(ax, bins, cmap, norm, color_dict, font_params):
     _finish_polar_panel(ax, font_params)
 
 
-def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, color_dict,
-                                    font_params, SAVE_PLOT_PAPER_PATH,
-                                    overlap_coefficient=0.1, overlap_minutes=80,
-                                    elongation_separation=helper_functions.ELONGATION_SEPARATION_DEG,
+def make_strudl_fn_analysis_plot_v2(prepared, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
                                     bin_width_deg=45.0, min_expected_detections=5.0,
-                                    log2_odds_cap=3.0, prepared=None, annotate=True):
+                                    log2_odds_cap=3.0, annotate=True):
     """
     Draw the five-panel false-negative analysis and return its numbers.
 
-    Panels (a) and (b) compare the detected and the missed CMEs on speed and on half-width, and
-    panel (e) on whether the field was shared with an obscuring CME. Panels (c) and (d) draw the
-    signed separation and the latitude as polar views, from solar north and edge-on. Each bin is
-    painted with its odds of detection against the rest of the sample, on one colour scale across
-    both panels; neither carries a statistic of its own, so both tests are returned instead.
-
-    Saves strudl_fn_analysis_v2[_bare].pdf and .png.
-
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`. Ignored when `prepared` is given.
-    strudl_cmes_path, overlaps_path, overlap_coefficient, overlap_minutes, elongation_separation
-        Passed to `_fn_analysis_populations`. Ignored when `prepared` is given.
-    color_dict, font_params : dict
-        Palette and font sizes; the font sizes are raised by `_enlarged_fonts`.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
-    bin_width_deg : float, default=45.0
-        Width of both sets of polar bins. Must divide 360 and 180 exactly, see `_check_bin_width`.
-    min_expected_detections : float, default=5.0
-        Passed to `binned_detection_odds`.
-    log2_odds_cap : float, default=3.0
-        Bounds the colour scale at a factor of 2**cap either way, so one extreme bin cannot
-        flatten the rest.
-    prepared : dict, optional
-        Output of `_fn_analysis_populations`, to avoid repeating its Horizons query across the two
-        runs of this figure.
-    annotate : bool, default=True
-        False drops the key, the panel letters, the median legends and the statistics boxes, and
-        writes under the `_bare` name. The colourbar stays, being the scale the wedges are read
-        against rather than a key to them. The numbers are identical, the bootstrap being seeded.
+    (a), (b): TP vs FN speed and half-width. (c), (d): detection odds by signed separation and
+    latitude, on one colour scale capped at 2**`log2_odds_cap`. (e): detection odds of overlap
+    with another CME, unadjusted and adjusted for (a) to (d), beside the adjusted odds of the
+    other factors. `prepared` comes from
+    `_fn_analysis_populations`. `annotate=False` drops the
+    key, letters, legends and statistics boxes and writes the `_bare` file.
 
     Returns
     -------
     dict
-        `_fn_analysis_summary` extended with `bin_width_deg`, `min_expected_detections`,
-        `bin_width_sensitivity`, and a `panels` entry per panel.
+        `_fn_analysis_summary` plus `bin_width_deg`, `min_expected_detections`,
+        `bin_width_sensitivity`, and one `panels` entry per panel.
     """
 
     _check_bin_width(bin_width_deg)
 
-    if prepared is None:
-        prepared = _fn_analysis_populations(donki_df, strudl_cmes_path, overlaps_path,
-                                            overlap_coefficient, overlap_minutes,
-                                            elongation_separation)
-
     populations = prepared['populations']
     colors = {'TP': color_dict['geosphere_lime'], 'FN': color_dict['geosphere_midnight_green']}
     strokes = {'TP': color_dict['geosphere_lime_shade'], 'FN': None}
-    font_params = _enlarged_fonts(font_params)
+    figsize = (13, 18)
+    font_params = _fonts_for_width(font_params, figsize[0])
 
     separation_edges, latitude_edges = _detection_bin_edges(bin_width_deg)
 
@@ -1422,21 +1170,19 @@ def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, c
     latitude_bins = binned_detection_odds(populations, 'latitude', latitude_edges,
                                           min_expected_detections)
 
-    # one scale over both panels, from the coloured bins only, so a colour means the same odds
-    # ratio in either view
     spread = [abs(np.log2(b['oddsRatioPlot'])) for b in separation_bins + latitude_bins
               if not b['sparse']]
     limit = min(float(np.ceil(max(spread))), float(log2_odds_cap)) if spread else 1.0
     cmap = detection_odds_colormap(color_dict)
     norm = plt.Normalize(vmin=-limit, vmax=limit)
 
-    fig = plt.figure(figsize=(13, 16))
-    grid = GridSpec(3, 4, figure=fig, height_ratios=[1.0, 1.25, 1.0], hspace=0.38, wspace=0.65,
-                    top=0.92)
+    fig = plt.figure(figsize=figsize)
+    grid = GridSpec(3, 4, figure=fig, height_ratios=[1.0, 1.25, 1.0], hspace=0.55,
+                    wspace=0.65, top=0.87)
     axes = [fig.add_subplot(grid[0, 0:2]), fig.add_subplot(grid[0, 2:4]),
             fig.add_subplot(grid[1, 0:2], projection='polar'),
             fig.add_subplot(grid[1, 2:4], projection='polar'),
-            fig.add_subplot(grid[2, 1:3])]
+            fig.add_subplot(grid[2, 0:4])]
 
     summary = _fn_analysis_summary(prepared)
     summary['bin_width_deg'] = float(bin_width_deg)
@@ -1462,7 +1208,6 @@ def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, c
         summary['panels'][key] = {'bin_width_deg': float(bin_width_deg), 'chi2': chi2, 'dof': dof,
                                   'p': p_value, 'bins': panel_bins}
 
-    # the drawn width joins the standard set, so the scan always contains this figure's own test
     summary['bin_width_sensitivity'] = detection_bin_width_sensitivity(
         populations, widths=tuple(sorted({15.0, 20.0, 30.0, 45.0, 60.0, float(bin_width_deg)})),
         min_expected_detections=min_expected_detections)
@@ -1471,7 +1216,6 @@ def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, c
     scalar_map.set_array([])
     cbar = fig.colorbar(scalar_map, cax=axes[3].inset_axes([1.06, 0.15, 0.035, 0.70]),
                         orientation='vertical')
-    # the odds ratio is multiplicative: the scale is linear in log2 but labelled in odds ratios
     powers = np.arange(-np.floor(limit), np.floor(limit) + 1)
     cbar.set_ticks(powers)
     cbar.set_ticklabels(['1' if p == 0 else (f'{2 ** int(p):g}' if p > 0 else f'1/{2 ** int(-p):g}')
@@ -1479,8 +1223,8 @@ def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, c
     cbar.set_label('Detection Odds Ratio', fontsize=font_params['label_fontsize'])
     cbar.ax.tick_params(labelsize=font_params['ticks_fontsize'])
 
-    summary['panels']['overlap'] = _plot_overlap_panel(axes[4], populations, colors, strokes,
-                                                       font_params, annotate)
+    summary['panels']['overlap'] = _plot_overlap_panel(axes[4], prepared, separation_bins,
+                                                       color_dict, font_params, annotate)
 
     if annotate:
         _population_legend(fig, populations, colors, strokes, font_params)
@@ -1494,23 +1238,99 @@ def make_strudl_fn_analysis_plot_v2(donki_df, strudl_cmes_path, overlaps_path, c
     return summary
 
 
-def _read_paired_tracks(paired_tracks_path):
+def make_strudl_overlap_strata_plot(prepared, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
+                                    annotate=True):
     """
-    Read the paired tracks that carry an automatic counterpart. Serves `_paired_track_profiles`.
+    Draw the detection rate of overlapping and non-overlapping CMEs within terciles of each
+    quantity of the false-negative analysis, with the Mantel-Haenszel odds ratio over them.
 
-    Narrower than STRUDL having detected the CME: `strudlTrackAvailable` is the flag
-    `build_paired_track_records` sets for the tracks surviving the ecliptic-correction and
-    Earth-position-angle cuts, 80 of the 166 hand-corrected tracks.
-
-    Parameters
-    ----------
-    paired_tracks_path : str
-        Path to manual_vs_strudl_tracks.json.
+    `annotate=False` drops the key, letters and statistics and writes the `_bare` file.
 
     Returns
     -------
-    pandas.DataFrame
-        The rows with `strudlTrackAvailable` set.
+    dict
+        Per quantity, the tercile edges, the detection counts per tercile and overlap group, and
+        the Mantel-Haenszel `odds_ratio`, interval and `p`.
+    """
+
+    visible = prepared['visible']
+    detected = visible['associatedStrudlID'].notna().to_numpy()
+    overlapping = visible['overlapping'].astype(bool).to_numpy()
+    figsize = (13, 10)
+    font_params = _fonts_for_width(font_params, figsize[0])
+    color = color_dict['geosphere_midnight_green']
+    quantities = (('speed', 'CME speed at 21.5 R$_\\odot$ [km s$^{-1}$]'),
+                  ('halfAngle', 'CME half-width [deg]'), ('absLatitude', 'CME |latitude| [deg]'),
+                  ('phiSigned', 'CME–STEREO-A separation $\\phi$ [deg]'))
+
+    fig, axes = plt.subplots(2, 2, figsize=figsize, sharey=True)
+    axes = axes.ravel()
+    fig.subplots_adjust(left=0.08, right=0.99, wspace=0.15, hspace=0.5, top=0.89)
+    summary = {}
+
+    for ax, (key, xlabel) in zip(axes, quantities):
+        tercile, edges = pd.qcut(visible[key].astype(float), 3, labels=False, retbins=True,
+                                 duplicates='drop')
+        tercile = tercile.to_numpy()
+        counts = {}
+        tables = []
+        for i in range(len(edges) - 1):
+            in_bin = tercile == i
+            table = [[int((detected & overlapping & in_bin).sum()),
+                      int((~detected & overlapping & in_bin).sum())],
+                     [int((detected & ~overlapping & in_bin).sum()),
+                      int((~detected & ~overlapping & in_bin).sum())]]
+            tables.append(table)
+            counts[i] = table
+            for row, (offset, face) in enumerate(((-0.1, color), (0.1, 'white'))):
+                n_detected, n_missed = table[row]
+                low, high = proportion_confint(n_detected, n_detected + n_missed, method='wilson')
+                rate = n_detected / (n_detected + n_missed)
+                ax.errorbar(i + offset, 100 * rate, yerr=[[100 * (rate - low)], [100 * (high - rate)]],
+                            fmt='o', ms=12, color=color, markerfacecolor=face, markeredgewidth=1.5,
+                            capsize=3)
+
+        stratified = StratifiedTable(tables)
+        low, high = stratified.oddsratio_pooled_confint()
+        summary[key] = {'edges': [float(e) for e in edges], 'tables': counts,
+                        'odds_ratio': float(stratified.oddsratio_pooled),
+                        'odds_ratio_ci_low': float(low), 'odds_ratio_ci_high': float(high),
+                        'p': float(stratified.test_null_odds().pvalue)}
+
+        ax.set_xticks(range(len(edges) - 1))
+        ax.set_xticklabels([f'{edges[i]:.0f}\u2013{edges[i + 1]:.0f}' for i in range(len(edges) - 1)],
+                           fontsize=font_params['ticks_fontsize'])
+        ax.set_xlim(-0.5, len(edges) - 1.5)
+        ax.set_xlabel(xlabel, fontsize=font_params['label_fontsize'])
+        ax.tick_params(labelsize=font_params['ticks_fontsize'])
+        ax.spines[['top', 'right']].set_visible(False)
+
+    for ax in axes[::2]:
+        ax.set_ylabel('Detected [%]', fontsize=font_params['label_fontsize'])
+    axes[0].set_ylim(0, None)
+
+    if annotate:
+        handles = [Line2D([], [], marker='o', ls='', ms=12, color=color, markerfacecolor=face,
+                          markeredgewidth=1.5, label=label)
+                   for face, label in ((color, 'Overlapping'), ('white', 'Not overlapping'))]
+        fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, 1.0), ncol=2,
+                   frameon=False, fontsize=font_params['legend_fontsize'])
+        _place_panel_letters(fig, list(zip(axes, 'abcd')), font_params)
+
+    name = 'strudl_fn_overlap_strata' if annotate else 'strudl_fn_overlap_strata_bare'
+    plt.savefig(SAVE_PLOT_PAPER_PATH + name + '.pdf', bbox_inches='tight')
+    plt.savefig(SAVE_PLOT_PAPER_PATH + name + '.png', dpi=300, bbox_inches='tight')
+    plt.close(fig)
+
+    return summary
+
+
+def _read_paired_tracks(paired_tracks_path):
+    """
+    Read the paired tracks that have a STRUDL counterpart.
+
+    `strudlTrackAvailable` marks the tracks surviving the ecliptic-correction and
+    Earth-position-angle cuts in `build_paired_track_records`.
     """
 
     paired_df = pd.read_json(paired_tracks_path)
@@ -1520,24 +1340,12 @@ def _read_paired_tracks(paired_tracks_path):
 
 def _paired_track_overlap(row):
     """
-    Pair up one track's two elongation profiles over the time range they share.
+    Interpolate one track's manual elongations onto the STRUDL timestamps they share.
 
-    Serves `_paired_track_profiles`. The manual profile is interpolated onto the STRUDL timestamps,
-    which STRUDL being the thing judged and the denser sampled of the two. The shared window
-    matters because most STRUDL tracks begin before the first manual point, and `np.interp` holds
-    the manual elongation flat outside its range rather than refusing, so the whole STRUDL track
-    would measure that flat extension instead of the disagreement between two tracks.
+    Restricted to the shared time range because `np.interp` extends the manual profile flat
+    outside its range, and most STRUDL tracks start before the first manual point.
 
-    Parameters
-    ----------
-    row : pandas.Series
-        One paired track, carrying `time_manual`, `time_strudl`, `elongation_manual` and
-        `elongation_strudl`.
-
-    Returns
-    -------
-    tuple of numpy.ndarray
-        (interpolated manual, STRUDL) elongations on the shared STRUDL timestamps.
+    Returns (interpolated manual, STRUDL) elongation arrays.
     """
 
     time_manual = pd.to_datetime(pd.Series(row['time_manual'])).to_numpy()
@@ -1557,23 +1365,15 @@ def _paired_track_overlap(row):
 
 def _paired_track_profiles(paired_tracks_path):
     """
-    Reduce the paired tracks to pooled point pairs and per-event elongation spans.
+    Pool the paired tracks into matched points and per-event elongation spans.
 
-    Serves `make_strudl_tracking_performance_plot`. The point pairs are pooled because the
-    agreement and residual panels never ask which track a point came from. The spans are taken over
-    the whole track rather than the shared window, the retention panel asking how far each track
-    got rather than where the two overlap in time.
-
-    Parameters
-    ----------
-    paired_tracks_path : str
-        Path to manual_vs_strudl_tracks.json.
+    Spans cover each whole track, not just the shared window.
 
     Returns
     -------
     tuple
-        (manual, strudl, spans, n_events). The first two are pooled elongations; `spans` is one
-        row per event, (manual min, manual max, strudl min, strudl max).
+        (manual, strudl, spans, n_events). `spans` has one row per event:
+        (manual min, manual max, strudl min, strudl max).
     """
 
     manual, strudl, spans = [], [], []
@@ -1591,23 +1391,12 @@ def _paired_track_profiles(paired_tracks_path):
 
 
 
-# where the retention curve is evaluated; it stops at 24 deg because HI-1A's field of view does
+# stops at 24 deg, the edge of the HI-1A field of view
 _RETENTION_GRID = np.arange(5.0, 24.01, 0.25)
 
 
 def midnight_green_colormap(color_dict):
-    """
-    Build the sequential light-to-dark colormap for the tracking-profile hexbin.
-
-    Parameters
-    ----------
-    color_dict : dict
-        Palette built in __main__.
-
-    Returns
-    -------
-    matplotlib.colors.LinearSegmentedColormap
-    """
+    """Sequential white-to-midnight-green colormap for the tracking hexbin."""
 
     return LinearSegmentedColormap.from_list(
         'midnight_green',
@@ -1620,23 +1409,9 @@ def midnight_green_colormap(color_dict):
 
 def _tracking_retention(spans, grid):
     """
-    Fraction of the tracks reaching each elongation manually that STRUDL reaches too.
+    Fraction of manual tracks covering each elongation that STRUDL covers too.
 
-    Serves `_retention_with_band`. A track counts at an elongation when its span covers it, so a
-    STRUDL track dropped early leaves the numerator while staying in the denominator.
-
-    Parameters
-    ----------
-    spans : numpy.ndarray
-        Per-event spans from `_paired_track_profiles`.
-    grid : numpy.ndarray
-        Elongations to evaluate at.
-
-    Returns
-    -------
-    tuple of numpy.ndarray
-        (retention, n_manual). The denominator falls away at both ends of the grid and is what
-        decides where the curve is worth showing.
+    Returns (retention, n_manual), where n_manual is the denominator per elongation.
     """
 
     manual = (spans[:, None, 0] <= grid) & (spans[:, None, 1] >= grid)
@@ -1648,29 +1423,10 @@ def _tracking_retention(spans, grid):
 
 def _retention_with_band(spans, grid, n_bootstrap=2000, min_tracks=10, seed=0):
     """
-    Add a bootstrap band to the retention curve. Serves `make_strudl_tracking_performance_plot`.
+    Retention curve with a 95 % bootstrap band, resampled over events rather than points.
 
-    Resampled over events rather than track points: the question is how the curve would move with
-    a different sample of 80 CMEs, where resampling points would give the far narrower uncertainty
-    of having measured these CMEs densely.
-
-    Parameters
-    ----------
-    spans : numpy.ndarray
-        Per-event spans from `_paired_track_profiles`.
-    grid : numpy.ndarray
-        Elongations to evaluate at.
-    n_bootstrap : int, default=2000
-        Event resamples behind the band.
-    min_tracks : int, default=10
-        Fewest manual tracks an elongation needs before it is shown.
-    seed : int, default=0
-        Fixed, so the band is the same on every run of the figure.
-
-    Returns
-    -------
-    tuple of numpy.ndarray
-        (retention, low, high, n_manual, valid). `low` and `high` are NaN outside `valid`.
+    Returns (retention, low, high, n_manual, valid), where `valid` marks elongations with at
+    least `min_tracks` manual tracks; `low` and `high` are NaN elsewhere.
     """
 
     retention, n_manual = _tracking_retention(spans, grid)
@@ -1680,7 +1436,7 @@ def _retention_with_band(spans, grid, n_bootstrap=2000, min_tracks=10, seed=0):
     boot = np.array([_tracking_retention(spans[rng.integers(0, len(spans), len(spans))], grid)[0]
                      for _ in range(n_bootstrap)])
 
-    # only the shown part, which also keeps nanpercentile off the all-NaN columns beyond the grid
+    # restricted to `valid`, which also keeps nanpercentile off all-NaN columns
     low, high = np.full(grid.shape, np.nan), np.full(grid.shape, np.nan)
     low[valid], high[valid] = np.nanpercentile(boot[:, valid], [2.5, 97.5], axis=0)
 
@@ -1690,47 +1446,34 @@ def _retention_with_band(spans, grid, n_bootstrap=2000, min_tracks=10, seed=0):
 def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_params,
                                           SAVE_PLOT_PAPER_PATH):
     """
-    Draw how closely STRUDL's time-elongation profiles follow the hand-corrected ones.
+    Draw how closely STRUDL's time-elongation profiles follow the manual ones.
 
-    Three panels on the same paired tracks: (a) whether the two agree where both exist, as the
-    density of matched points about the 1:1 line; (b) how far along the manual track STRUDL stays;
-    (c) whether the disagreement in (a) is a bias and whether it grows, as the residual against
-    elongation.
-
-    Conditioned on an automatic track existing, the cut `_read_paired_tracks` applies, so (b) is
-    how much of a track STRUDL keeps once it has one rather than how often it finds one at all;
-    the false-negative figure answers the second question. Saves strudl_tracking_profiles.pdf
-    and .png.
-
-    Parameters
-    ----------
-    paired_tracks_path : str
-        Path to manual_vs_strudl_tracks.json.
-    color_dict, font_params : dict
-        Palette and font sizes; the font sizes are raised by `_enlarged_fonts`.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
+    (a) Matched-point density about the 1:1 line. (b) Share of tracks STRUDL still follows at
+    each elongation. (c) Residual against elongation. Conditioned on a STRUDL track existing;
+    the false-negative figure covers how often one exists.
 
     Returns
     -------
     dict
-        `n_events`, `n_matched_points`, `retention` read off at 10, 15 and 20 deg with its
-        interval and track count, `median_residual`, and `residual_quantiles` per elongation bin.
+        `n_events`, `n_matched_points`, `retention` at 10, 15 and 20 deg with interval and track
+        count, `median_residual`, and `residual_quantiles` per elongation bin.
     """
 
     manual, strudl, spans, n_events = _paired_track_profiles(paired_tracks_path)
     grid = _RETENTION_GRID
 
-    font_params = _enlarged_fonts(font_params)
-    annotation_fontsize = font_params['legend_fontsize'] - 6
+    figsize = (13, 5.6)
+    font_params = _fonts_for_width(font_params, figsize[0])
     base = color_dict['geosphere_midnight_green']
     tint_40 = color_dict['geosphere_midnight_green_40']
     tint_15 = color_dict['geosphere_midnight_green_15']
 
-    fig, axes = plt.subplots(1, 3, figsize=(18.5, 6))
+    fig = plt.figure(figsize=figsize)
+    axes = fig.subplots(1, 3)
+    # margins set so the saved figure is not cropped, which would enlarge its printed text
+    fig.subplots_adjust(left=0.08, right=0.98, top=0.93, bottom=0.27, wspace=0.5)
     summary = {'n_events': int(n_events), 'n_matched_points': int(manual.size)}
 
-    # (a) agreement between the two profiles
     ax = axes[0]
     hexes = ax.hexbin(manual, strudl, gridsize=40, extent=(0, 26, 0, 26),
                       cmap=midnight_green_colormap(color_dict), norm=LogNorm(), mincnt=1,
@@ -1738,15 +1481,14 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     ax.plot([0, 26], [0, 26], color='0.3', lw=1, ls='--', label='1:1')
     ax.set(xlim=(0, 26), ylim=(0, 26), aspect='equal',
            xticks=np.arange(0, 26, 5), yticks=np.arange(0, 26, 5))
-    ax.set_xlabel('Manual elongation [deg]', fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('STRUDL elongation [deg]', fontsize=font_params['label_fontsize'])
-    # an inset rather than space taken out of the axes, which would shrink (a) below the other two
-    colorbar = fig.colorbar(hexes, cax=ax.inset_axes([1.04, 0.0, 0.045, 1.0]))
-    colorbar.set_label('Number of track points', fontsize=font_params['label_fontsize'] - 3)
-    colorbar.ax.tick_params(labelsize=font_params['ticks_fontsize'] - 3)
+    ax.set_xlabel('$\\epsilon_\\mathrm{Manual}$ [deg]', fontsize=font_params['label_fontsize'])
+    ax.set_ylabel('$\\epsilon_\\mathrm{STRUDL}$ [deg]', fontsize=font_params['label_fontsize'])
+    colorbar = fig.colorbar(hexes, cax=ax.inset_axes([0.0, -0.36, 1.0, 0.05]),
+                            orientation='horizontal')
+    colorbar.set_label('Track points', fontsize=font_params['legend_fontsize'])
+    colorbar.ax.tick_params(labelsize=font_params['ticks_fontsize'])
     ax.legend(loc='upper left', frameon=False, fontsize=font_params['legend_fontsize'])
 
-    # (b) how far along the manual track STRUDL stays
     ax = axes[1]
     retention, low, high, n_manual, valid = _retention_with_band(spans, grid)
     ax.fill_between(grid[valid], low[valid] * 100, high[valid] * 100, color=tint_40, lw=0)
@@ -1755,34 +1497,26 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     summary['retention'] = {}
     for elongation in (10, 15, 20):
         at = np.argmin(np.abs(grid - elongation))
-        ax.plot(elongation, retention[at] * 100, 'o', color=base, ms=6)
+        ax.plot(elongation, retention[at] * 100, 'o', color=base, ms=8)
         ax.annotate(f'{retention[at] * 100:.0f} %', (elongation, retention[at] * 100),
-                    textcoords='offset points', xytext=(6, 6), fontsize=annotation_fontsize,
+                    textcoords='offset points', xytext=(6, 6), fontsize=font_params['annotation_fontsize'],
                     color=base)
         summary['retention'][elongation] = {'retention': float(retention[at]),
                                             'ci_low': float(low[at]), 'ci_high': float(high[at]),
                                             'n_manual': int(n_manual[at])}
 
     ax.set(xlim=(5, 24), ylim=(0, 105))
-    ax.set_xlabel('Elongation [deg]', fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('CMEs still tracked by STRUDL [%]', fontsize=font_params['label_fontsize'])
+    ax.set_xlabel('$\\epsilon$ [deg]', fontsize=font_params['label_fontsize'])
+    ax.set_ylabel('Tracked by STRUDL [%]', fontsize=font_params['label_fontsize'])
 
-    # the tracks behind the curve: a retention of 40 per cent means something different over 60
-    # tracks than over 12
-    for elongation in np.arange(5, 25, 5):
-        ax.text(elongation, -0.22, f'{n_manual[np.argmin(np.abs(grid - elongation))]}',
-                transform=ax.get_xaxis_transform(), ha='center',
-                fontsize=font_params['ticks_fontsize'] - 4, color='0.35')
-
-    # (c) the residual against elongation
     ax = axes[2]
-    residual = strudl - manual
+    residual = manual - strudl
     edges = np.arange(4, 25, 2)
     centres = 0.5 * (edges[1:] + edges[:-1])
     quantiles = []
     for low_edge, high_edge in zip(edges[:-1], edges[1:]):
         in_bin = (manual >= low_edge) & (manual < high_edge)
-        # under 20 points a 5th and a 95th percentile are just the bin's two extreme points
+        # under 20 points the 5th and 95th percentiles are just the extremes
         quantiles.append(np.percentile(residual[in_bin], [5, 25, 50, 75, 95])
                          if in_bin.sum() >= 20 else [np.nan] * 5)
     quantiles = np.asarray(quantiles)
@@ -1792,11 +1526,18 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
                     label='5–95 %')
     ax.fill_between(centres, quantiles[:, 1], quantiles[:, 3], color=tint_40, lw=0,
                     label='25–75 %')
-    ax.plot(centres, quantiles[:, 2], color=base, lw=2.5, marker='o', ms=5, label='Median')
+    ax.plot(centres, quantiles[:, 2], color=base, lw=2.5, marker='o', ms=7, label='Median')
     ax.set(xlim=(4, 24))
-    ax.set_xlabel('Manual elongation [deg]', fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('STRUDL − manual elongation [deg]', fontsize=font_params['label_fontsize'])
-    ax.legend(frameon=False, loc='lower left', fontsize=font_params['legend_fontsize'])
+    ax.set_xlabel('$\\epsilon_\\mathrm{Manual}$ [deg]', fontsize=font_params['label_fontsize'])
+    ax.set_ylabel('$\\epsilon_\\mathrm{Manual} - \\epsilon_\\mathrm{STRUDL}$ [deg]',
+                  fontsize=font_params['label_fontsize'])
+    handles, labels = ax.get_legend_handles_labels()
+    legend_style = dict(frameon=False, loc='upper center', fontsize=font_params['legend_fontsize'],
+                        handlelength=1.2, columnspacing=0.8, handletextpad=0.4)
+    # two legends, since one cannot centre a lone entry in its last row
+    ax.add_artist(ax.legend(handles[:2], labels[:2], bbox_to_anchor=(0.5, -0.24), ncol=2,
+                            **legend_style))
+    ax.legend(handles[2:], labels[2:], bbox_to_anchor=(0.5, -0.345), **legend_style)
 
     summary['median_residual'] = float(np.median(residual))
     summary['residual_quantiles'] = {float(centre): dict(zip(('p5', 'p25', 'p50', 'p75', 'p95'),
@@ -1805,14 +1546,10 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
 
     for ax, letter in zip(axes, 'abc'):
         ax.text(0.0, 1.01, f'({letter})', transform=ax.transAxes, va='bottom', fontweight='bold',
-                fontsize=font_params['label_fontsize'])
+                fontsize=font_params['heading_fontsize'])
         ax.tick_params(labelsize=font_params['ticks_fontsize'])
         ax.spines[['top', 'right']].set_visible(False)
         ax.set_box_aspect(1)
-
-    fig.tight_layout()
-    # tight_layout does not see the inset colourbar, so the gaps are set by hand
-    fig.subplots_adjust(bottom=0.2, wspace=0.48)
 
     plt.savefig(SAVE_PLOT_PAPER_PATH + 'strudl_tracking_profiles.pdf', bbox_inches='tight')
     plt.savefig(SAVE_PLOT_PAPER_PATH + 'strudl_tracking_profiles.png', dpi=300,
@@ -1822,38 +1559,29 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     return summary
 
 
-# ---------------------------------------------------------------------------------------------
-# Contingency-table verification, after Verbeke et al. (2019), doi:10.1029/2018SW002046
-# ---------------------------------------------------------------------------------------------
-
-# everything but these counts as a predicted non-arrival, except 'no_fit', which is no forecast
+# 'no_fit' is no forecast; any other outcome but 'arrival' is a predicted non-arrival
 PREDICTED_ARRIVAL = 'arrival'
 NOT_A_FORECAST = 'no_fit'
 
 
 def _ratio(numerator, denominator):
-    """Safe division for `contingency_scores`; NaN on a zero denominator."""
+    """Division that returns NaN on a zero denominator."""
 
     return float(numerator) / float(denominator) if denominator else np.nan
 
 
 def contingency_scores(hits, misses, false_alarms, correct_rejections):
     """
-    The eight skill scores of Verbeke et al. (2019), Table 9, from one contingency table.
+    The skill scores of Verbeke et al. (2019, doi:10.1029/2018SW002046), Table 9.
 
-    Parameters
-    ----------
-    hits, misses, false_alarms, correct_rejections : int
-        The four cells.
+    POD, SR, FAR, bias and CSI ignore correct rejections. Accuracy, POFD and HK depend on them,
+    so they only mean anything against the stated population.
 
     Returns
     -------
     dict
-        The cells as 'H', 'M', 'FA', 'CR', their `total`, and POD, SR, FAR, bias, CSI, accuracy,
-        POFD and HK. The first five carry no correct-rejection term and so do not move when the
-        population boundary does; accuracy, POFD and HK do, and with CR an order of magnitude
-        above FA the last two collapse onto POD, so they only mean anything against the stated
-        population. NaN where a denominator is zero.
+        The cells as 'H', 'M', 'FA', 'CR', their `total`, and POD, SR, FAR, bias, CSI,
+        accuracy, POFD and HK, NaN where a denominator is zero.
     """
 
     pod = _ratio(hits, hits + misses)
@@ -1876,8 +1604,7 @@ def contingency_scores(hits, misses, false_alarms, correct_rejections):
             'HK': np.nan if (np.isnan(pod) or np.isnan(pofd)) else pod - pofd}
 
 
-# which VENN_SETS a CME must be in for each model to predict an arrival. The masks come from
-# get_venn_set_masks, so the scores cannot drift from the Venn figure.
+# the VENN_SETS a CME must be in for each model to predict an arrival
 GEOMETRY_MODELS = {
     'Ellipse': ('A',),
     'Ellipse + STRUDL': ('A', 'S'),
@@ -1892,22 +1619,7 @@ GEOMETRY_REFERENCE = 'STRUDL'
 
 
 def geometry_contingency(population, predicted, observed):
-    """
-    Score one binary predictor. Serves `geometry_skill_summary`.
-
-    No hit window: the prediction is a yes or no on whether the CME can reach Earth at all, so an
-    event falls in exactly one cell and the four cells sum to the population.
-
-    Parameters
-    ----------
-    population, predicted, observed : pandas.Series
-        Boolean masks on a common index.
-
-    Returns
-    -------
-    dict
-        As `contingency_scores`.
-    """
+    """Contingency scores of one yes/no arrival predictor over `population` (boolean masks)."""
 
     return contingency_scores(hits=int((population & predicted & observed).sum()),
                               misses=int((population & ~predicted & observed).sum()),
@@ -1917,24 +1629,15 @@ def geometry_contingency(population, predicted, observed):
 
 def geometry_skill_summary(donki_df):
     """
-    Score each GEOMETRY_MODELS predictor of an Earth arrival.
+    Score each GEOMETRY_MODELS predictor of an Earth arrival over the HI-1A-visible CMEs.
 
-    The population is every CME that could have appeared in the HI-1A field of view, the
-    observation a DONKI in-situ link at Earth. Requiring a STRUDL detection can only shrink the
-    set of predicted arrivals, so it trades recall for precision and the only question is which
-    way the trade goes. The masks come from `get_venn_set_masks`, so each model's cells are Venn
-    regions by construction.
-
-    Parameters
-    ----------
-    donki_df : pandas.DataFrame
-        Deduplicated analyses from `load_donki_data`.
+    Uses the Venn set masks, so each model's cells are Venn regions by construction.
 
     Returns
     -------
     dict
-        `models`, one `contingency_scores` dict per model; `reference`, the model named by
-        GEOMETRY_REFERENCE; and `population` with `n_visible`, `n_arrived` and the set totals.
+        `models` (one `contingency_scores` dict per model), `reference`, and `population` with
+        `n_visible`, `n_arrived` and the set totals.
     """
 
     masks = get_venn_set_masks(donki_df)
@@ -1960,21 +1663,14 @@ def forecast_events(results_df):
     """
     Reduce a forecast results table to one verification event per forecast.
 
-    Serves `forecast_error_table`. Rows whose DBM fit was rejected are excluded rather than scored
-    as predicted non-arrivals, which would credit the model for having said nothing; they are
-    counted separately as forecast yield.
-
-    Parameters
-    ----------
-    results_df : pandas.DataFrame
-        From `load_forecast_results`.
+    Rejected DBM fits are counted as `not_forecast` rather than scored as predicted
+    non-arrivals, which would credit the model for saying nothing.
 
     Returns
     -------
     tuple
-        (events, not_forecast). Each event carries both CME ids, the `featureCode`, `predicted`
-        and `observed` flags, and `dt_h`, the signed arrival time error in hours, NaN where either
-        time is missing.
+        (events, not_forecast). Each event has both CME ids, `featureCode`, `predicted`,
+        `observed`, and `dt_h`, the signed arrival time error in hours (NaN if a time is missing).
     """
 
     events = []
@@ -2007,23 +1703,16 @@ def forecast_events(results_df):
 
 def hit_error_statistics(errors, n_bootstrap=10000, seed=42):
     """
-    Verbeke's hit-only error metrics with confidence intervals. Serves `forecast_error_summary`.
+    Hit-only arrival time error metrics (Verbeke et al. 2019) with 95 % intervals.
 
-    Parameters
-    ----------
-    errors : array-like
-        Signed arrival time errors in hours; non-finite values are dropped.
-    n_bootstrap : int, default=10000
-        Resamples behind the MAE and RMSE intervals.
-    seed : int, default=42
-        Fixed, so the intervals are the same on every run.
+    ME takes a Student-t interval; MAE and RMSE take a percentile bootstrap. Non-finite errors
+    are dropped.
 
     Returns
     -------
     dict
-        `n`, `ME`, `MAE`, `RMSE`, `sd` and an interval for each of the first three. ME takes a
-        Student-t interval, being a mean; MAE and RMSE are not means of the quantity whose spread
-        is estimated, so they take a percentile bootstrap. All NaN on an empty sample.
+        `n`, `ME`, `MAE`, `RMSE`, `sd`, `median_abs`, and `ME_ci`, `MAE_ci`, `RMSE_ci`. Only `n`
+        and NaN metrics on an empty sample.
     """
 
     errors = np.asarray([e for e in errors if np.isfinite(e)], dtype=float)
@@ -2057,36 +1746,30 @@ def hit_error_statistics(errors, n_bootstrap=10000, seed=42):
     return summary
 
 
-# colour, marker and outline per pipeline, read only by the arrival-time error figure. The
-# 'ELEvo' entries are unused: the only call site supplies the two ELEvoHI arms alone.
-VERIFICATION_COLOR_KEYS = {'ELEvo': 'verification_elevo',
-                           'STRUDL-ELEvoHI': 'geosphere_lime',
+VERIFICATION_COLOR_KEYS = {'STRUDL-ELEvoHI': 'geosphere_lime',
                            'Manual-ELEvoHI': 'geosphere_midnight_green'}
 
-VERIFICATION_MARKERS = {'ELEvo': '^', 'STRUDL-ELEvoHI': '^', 'Manual-ELEvoHI': 'o'}
+VERIFICATION_MARKERS = {'STRUDL-ELEvoHI': '^', 'Manual-ELEvoHI': 'o'}
 
-# a pale fill needs a stroke to hold its edge against the page; a dark one does not and is omitted
+# only pale fills need an outline to hold their edge against the page
 VERIFICATION_STROKE_KEYS = {'STRUDL-ELEvoHI': 'geosphere_lime_shade'}
 
 
-# colour, marker and whether to annotate, per model of the performance diagram
+# (colour key, marker, filled) per performance diagram model
 GEOMETRY_STYLES = {
     'Ellipse': ('geosphere_midnight_green', 'o', True),
     'Ellipse + STRUDL': ('geosphere_lime_midnight_mix', 's', True),
     'STRUDL': ('geosphere_lime', '^', True),
 }
 
-# marker rim per model; None means the white default
+# marker edge colour key per model; None means white
 GEOMETRY_EDGE_KEYS = {
     'Ellipse': None,
     'Ellipse + STRUDL': None,
     'STRUDL': 'geosphere_lime_shade',
 }
 
-# fallback for a model with no style of its own; every GEOMETRY_MODELS entry has one
-GEOMETRY_REFERENCE_COLOR = '0.45'
-
-# annotation offset in points per model, set for the positions the current data put them at
+# annotation offsets in points, tuned to where the current data put the markers
 GEOMETRY_LABEL_OFFSETS = {
     'Ellipse': (14, 8),
     'Ellipse + STRUDL': (14, 8),
@@ -2097,29 +1780,10 @@ GEOMETRY_LABEL_OFFSETS = {
 def make_performance_diagram(summary, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
                              stem='performance_diagram'):
     """
-    Draw POD against the success ratio, with CSI and frequency-bias contours.
+    Draw POD against success ratio, with CSI and frequency-bias contours, one point per model.
 
-    POD, SR, FAR, bias and CSI can all be read off this one diagram, and none of them carries a
-    correct-rejection term, which makes it the comparison that does not move when the population
-    boundary does -- the right figure for a population whose correct rejections outnumber
-    everything else.
-
-    Each model is a single point, the prediction being untimed: either the geometry admits an
-    arrival or it does not. Requiring a STRUDL detection can only remove predicted arrivals, so
-    the step between markers is a pure recall-for-precision trade. Saves
-    performance_diagram.pdf and .png.
-
-    Parameters
-    ----------
-    summary : dict
-        From `geometry_skill_summary`. The model named by its `reference` key is labelled as such
-        rather than as a pipeline to run.
-    color_dict, font_params : dict
-        Palette and font sizes.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
-    stem : str, default='performance_diagram'
-        Filename stem, without extension.
+    None of these scores depends on correct rejections, which dominate this population.
+    `summary` comes from `geometry_skill_summary`.
     """
 
     grid = np.linspace(0.001, 1.0, 400)
@@ -2127,26 +1791,26 @@ def make_performance_diagram(summary, color_dict, font_params, SAVE_PLOT_PAPER_P
     csi_grid = 1.0 / (1.0 / sr_grid + 1.0 / pod_grid - 1.0)
     bias_grid = pod_grid / sr_grid
 
-    fig, ax = plt.subplots(figsize=(7.5, 7))
+    figsize = (7.5, 7)
+    font_params = _fonts_for_width(font_params, figsize[0])
+    fig, ax = plt.subplots(figsize=figsize)
 
     csi_contours = ax.contourf(sr_grid, pod_grid, csi_grid, levels=np.arange(0.0, 1.1, 0.1),
                                cmap='Greys', alpha=0.35)
     bias_lines = ax.contour(sr_grid, pod_grid, bias_grid, levels=[0.25, 0.5, 1.0, 1.5, 2.0, 4.0],
                             colors='0.4', linestyles='--', linewidths=0.8)
-    ax.clabel(bias_lines, fmt='%.2g', fontsize=font_params['ticks_fontsize'] - 3)
-
-    annotation_size = font_params['ticks_fontsize'] - 3
+    ax.clabel(bias_lines, fmt='%.2g', fontsize=font_params['annotation_fontsize'])
 
     for label, scores in summary['models'].items():
-        color_key, marker, filled = GEOMETRY_STYLES.get(label, (None, 'o', True))
-        color = color_dict[color_key] if color_key else GEOMETRY_REFERENCE_COLOR
+        color_key, marker, filled = GEOMETRY_STYLES[label]
+        color = color_dict[color_key]
 
-        edge_key = GEOMETRY_EDGE_KEYS.get(label)
+        edge_key = GEOMETRY_EDGE_KEYS[label]
         edge = color_dict[edge_key] if edge_key else 'white'
 
         legend_label = f'{label} (reference)' if label == GEOMETRY_REFERENCE else label
 
-        ax.plot(scores['SR'], scores['POD'], marker=marker, color=color, markersize=16,
+        ax.plot(scores['SR'], scores['POD'], marker=marker, color=color, markersize=12,
                 markerfacecolor=color if filled else 'white',
                 markeredgecolor=edge,
                 markeredgewidth=1.6 if filled else 2.4,
@@ -2154,20 +1818,21 @@ def make_performance_diagram(summary, color_dict, font_params, SAVE_PLOT_PAPER_P
 
         ax.annotate(f'CSI {scores["CSI"]:.2f}\nbias {scores["bias"]:.2f}',
                     (scores['SR'], scores['POD']), textcoords='offset points',
-                    xytext=GEOMETRY_LABEL_OFFSETS.get(label, (14, 8)),
-                    fontsize=annotation_size, color='0.2',
+                    xytext=GEOMETRY_LABEL_OFFSETS[label],
+                    fontsize=font_params['annotation_fontsize'], color='0.2',
                     bbox=dict(boxstyle='round,pad=0.18', fc='white', ec='none', alpha=0.85),
                     zorder=5)
 
     colorbar = fig.colorbar(csi_contours, ax=ax, fraction=0.046, pad=0.04)
     colorbar.set_label('Critical Success Index', fontsize=font_params['label_fontsize'])
+    colorbar.ax.tick_params(labelsize=font_params['ticks_fontsize'])
 
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    ax.set_xlabel('Success Ratio (1 - FAR)', fontsize=font_params['label_fontsize'])
+    ax.set_xlabel('Success Ratio (1 − FAR)', fontsize=font_params['label_fontsize'])
     ax.set_ylabel('Probability of Detection', fontsize=font_params['label_fontsize'])
     ax.tick_params(labelsize=font_params['ticks_fontsize'])
-    ax.legend(fontsize=font_params['legend_fontsize'] - 2, loc='upper center',
+    ax.legend(fontsize=font_params['legend_fontsize'], loc='upper center',
               bbox_to_anchor=(0.5, -0.12), ncol=3, frameon=False)
 
     fig.savefig(f'{SAVE_PLOT_PAPER_PATH}{stem}.pdf', bbox_inches='tight')
@@ -2175,42 +1840,29 @@ def make_performance_diagram(summary, color_dict, font_params, SAVE_PLOT_PAPER_P
     plt.close(fig)
 
 
-# fewest errors a half violin is drawn from; a smaller group draws its members instead, a kernel
-# density estimate over four or five points being a shape rather than a distribution
-MIN_VIOLIN_N = 10
+# (column, axis label, plain form) per scatter panel
+FORECAST_ERROR_AXES = (('speed', 'Initial CME speed [km s$^{-1}$]', 'initial CME speed'),
+                       ('halfwidth', 'CME half-width [deg]', 'CME half-width'))
 
-# what the scatter panels plot the error against, as (column, axis label, plain form)
-FORECAST_ERROR_AXES = (('speed', 'Initial CME speed [km s$^{-1}$]',
-                        'fitted initial CME speed [km/s]'),
-                       ('separation', 'CME-STEREO-A separation $\\phi$ [deg]',
-                        'CME-STEREO-A separation, unsigned [deg]'))
+# squares and diamonds, since circles and triangles already stand for the two forecast arms
+TRACK_DIFFERENCE_MEASURES = (
+    ('mean_abs_difference', '$|\\Delta\\epsilon|_\\mathrm{mean}$',
+     'mean |Manual - STRUDL| elongation over the shared time', 's',
+     'geosphere_midnight_green_70'),
+    ('end_difference', '$\\Delta\\epsilon_\\mathrm{max}$',
+     'Manual - STRUDL maximum elongation', 'D', 'geosphere_midnight_green_40'))
 
-FORECAST_ERROR_GROUPS = (('Overlapping', True), ('Not overlapping', False))
 
 
-def forecast_error_table(results_df, overlapping_ids):
+def forecast_error_table(results_df):
     """
-    Build one row per scoreable forecast, with its signed error and the quantities it is plotted
-    against.
-
-    The error comes from `forecast_events` rather than being recomputed, so the figure and the
-    contingency scores cannot end up with different conventions; it is forecast minus observation
-    in hours. Only events with both a predicted and an observed arrival have an error at all,
-    which is what cuts the automatic arm down the most.
-
-    Parameters
-    ----------
-    results_df : pandas.DataFrame
-        From `load_forecast_results`.
-    overlapping_ids : set
-        CME ids from `_overlapping_cme_ids`.
+    One row per forecast with both a predicted and an observed arrival.
 
     Returns
     -------
     pandas.DataFrame
-        `error`, `speed`, `separation`, `overlapping`, and `error_low`/`error_high` for the
-        ensemble range. `separation` is the apex-to-STEREO-A angle `phi`, already unsigned, not
-        `delta_target`, which measures the apex against L1 rather than against the imager.
+        `error` (forecast minus observation, hours), `speed`, `halfwidth`, and
+        `error_low`/`error_high` for the ensemble range.
     """
 
     events, _ = forecast_events(results_df)
@@ -2219,14 +1871,13 @@ def forecast_error_table(results_df, overlapping_ids):
     scoreable = events[events['predicted'] & events['observed']
                        & np.isfinite(events['dt_h'])]
 
-    columns = ['cmeID_elevo', 'vinit [km/s]', 'phi [°]',
+    columns = ['cmeID_elevo', 'vinit [km/s]', 'halfwidth [°]',
                'arrival_time [UT]', 'arrival_time_min [UT]', 'arrival_time_max [UT]']
     table = scoreable.merge(results_df[columns], on='cmeID_elevo', how='left')
 
     table['error'] = table['dt_h']
     table['speed'] = table['vinit [km/s]'].astype(float)
-    table['separation'] = table['phi [°]'].astype(float)
-    table['overlapping'] = table['cmeID_elevo'].isin(overlapping_ids)
+    table['halfwidth'] = table['halfwidth [°]'].astype(float)
 
     # the observation is one fixed instant per CME, so the ensemble bounds carry over unshifted
     forecast = pd.to_datetime(table['arrival_time [UT]'])
@@ -2239,8 +1890,7 @@ def forecast_error_table(results_df, overlapping_ids):
 
 
 def _forecast_error_correlations(table):
-    """Spearman's rho of one arm's error against each FORECAST_ERROR_AXES quantity, NaN under three
-    events. Serves `forecast_error_summary` and `_forecast_error_scatter_panel`."""
+    """Spearman's rho of the error against each FORECAST_ERROR_AXES column; NaN under three events."""
 
     correlations = {}
     for key, _, _ in FORECAST_ERROR_AXES:
@@ -2254,63 +1904,62 @@ def _forecast_error_correlations(table):
     return correlations
 
 
-def _forecast_error_overlap(table):
+def _track_differences(paired_tracks_path):
     """
-    Split one arm's error on the overlap flag and test the difference.
+    How far each usable STRUDL track departs from its manual track.
 
-    Serves `forecast_error_summary`. The flag comes from `_overlapping_cme_ids`, the same criterion
-    the false-negative figure judges detection on, so a CME obscured there is obscured here.
+    Returns
+    -------
+    pandas.DataFrame
+        Indexed by `cmeID_elevo`: `mean_abs_difference`, the mean |manual - STRUDL| elongation
+        over the time both tracks share (NaN without shared time), and `end_difference`, the
+        manual minus the STRUDL maximum elongation over the whole tracks.
+    """
 
-    Parameters
-    ----------
-    table : pandas.DataFrame
-        One arm, from `forecast_error_table`.
+    differences = {}
+    for _, row in _read_paired_tracks(paired_tracks_path).iterrows():
+        manual_interp, strudl = _paired_track_overlap(row)
+        differences[row['cmeID_elevo']] = {
+            'mean_abs_difference': np.abs(manual_interp - strudl).mean() if len(strudl) else np.nan,
+            'end_difference': np.max(row['elongation_manual']) - np.max(row['elongation_strudl'])}
+
+    return pd.DataFrame.from_dict(differences, orient='index')
+
+
+def _forecast_track_difference(tables, paired, differences):
+    """
+    Relate the absolute error difference (|manual| minus |automatic|) to the track differences.
+
+    Negative means the manual forecast is more accurate.
 
     Returns
     -------
     dict
-        Per FORECAST_ERROR_GROUPS name, the `n`, `median`, `ME` and `MAE`, plus the Mann-Whitney
-        `p` or NaN where either side is empty.
+        `data`, one row per paired CME with a usable STRUDL track: `abs_error_difference` and the
+        `TRACK_DIFFERENCE_MEASURES` columns; `n`; and per measure Spearman `rho`, `p` and `n`
+        in `correlations`.
     """
 
-    groups = {}
-    for name, flag in FORECAST_ERROR_GROUPS:
-        errors = table.loc[table['overlapping'] == flag, 'error'].to_numpy(float)
-        groups[name] = {'n': len(errors),
-                        'median': float(np.median(errors)) if len(errors) else np.nan,
-                        'ME': float(np.mean(errors)) if len(errors) else np.nan,
-                        'MAE': float(np.mean(np.abs(errors))) if len(errors) else np.nan}
+    manual, automatic = (tables[label].set_index('cmeID_elevo').loc[paired['cmes'], 'error'].abs()
+                         for label in paired['labels'])
 
-    both = [table.loc[table['overlapping'] == flag, 'error'].to_numpy(float)
-            for _, flag in FORECAST_ERROR_GROUPS]
+    data = differences.join((manual - automatic).rename('abs_error_difference'), how='inner')
 
-    if all(len(side) for side in both):
-        _, p_value = mannwhitneyu(*both, alternative='two-sided')
-        groups['p'] = float(p_value)
-    else:
-        groups['p'] = np.nan
+    correlations = {}
+    for column, *_ in TRACK_DIFFERENCE_MEASURES:
+        valid = data[[column, 'abs_error_difference']].dropna()
+        rho, p_value = spearmanr(valid[column], valid['abs_error_difference'])
+        correlations[column] = {'rho': float(rho), 'p': float(p_value), 'n': len(valid)}
 
-    return groups
+    return {'data': data, 'n': len(data), 'correlations': correlations}
 
 
 def _arm_error_statistics(table):
     """
-    Error statistics of one arm over the rows of `table`.
+    `n`, `hit_error_statistics` as `errors`, and the mean `ensemble_range` in hours.
 
-    Serves `forecast_error_summary` and `_forecast_error_paired`, so the headline numbers and the
-    shared-event numbers are formed the same way.
-
-    Parameters
-    ----------
-    table : pandas.DataFrame
-        One `forecast_error_table`, or a subset of its rows.
-
-    Returns
-    -------
-    dict
-        `n`, `errors` from `hit_error_statistics`, and `ensemble_range`, the mean width of the
-        DBM wind sweep in hours. That width is a deterministic range over the wind grid, not a
-        prediction interval, so it carries no coverage claim.
+    The ensemble range is a deterministic sweep over the DBM wind grid, not a prediction
+    interval.
     """
 
     return {'n': int(len(table)),
@@ -2320,26 +1969,18 @@ def _arm_error_statistics(table):
 
 def _forecast_error_paired(tables, labels):
     """
-    Compare the two arms on the events both of them forecast. Serves `forecast_error_summary`.
+    Compare the two arms on the CMEs both forecast.
 
-    The only unconfounded comparison: the arms do not cover the same CMEs, the automatic one
-    reaching a fraction of the manual one's events, so their headline errors differ partly because
-    the event mixes do. On the shared events that cancels and what is left is the cost of the
-    tracking. Paired by CME, hence a signed-rank rather than a rank-sum test.
-
-    Parameters
-    ----------
-    tables : dict
-        One `forecast_error_table` per arm.
-    labels : tuple of str
-        (manual, automatic). The difference is reported automatic minus manual.
+    The arms cover different CMEs, so only the shared events isolate the cost of automatic
+    tracking. Paired by CME, hence Wilcoxon signed-rank. Differences are automatic minus manual,
+    `labels` being (manual, automatic).
 
     Returns
     -------
     dict
-        {'n': 0} with no shared events; otherwise `n`, `labels`, the mean and median difference,
-        the Wilcoxon `p`, and `arms`, per arm the `hit_error_statistics` and `ensemble_range` of
-        the shared events alone.
+        {'n': 0} with no shared events; otherwise `n`, the shared `cmes`, `labels`, the mean and
+        median difference, the Wilcoxon `p`, and `arms` with `_arm_error_statistics` per arm over
+        the shared events.
     """
 
     manual, automatic = (tables[label].set_index('cmeID_elevo')['error'] for label in labels)
@@ -2351,6 +1992,7 @@ def _forecast_error_paired(tables, labels):
     difference = (automatic[shared] - manual[shared]).to_numpy(float)
 
     paired = {'n': int(len(shared)),
+              'cmes': list(shared),
               'labels': list(labels),
               'mean_difference': float(np.mean(difference)),
               'median_difference': float(np.median(difference)),
@@ -2358,29 +2000,17 @@ def _forecast_error_paired(tables, labels):
                            tables[label][tables[label]['cmeID_elevo'].isin(shared)])
                        for label in labels}}
 
-    # a signed-rank test needs a spread to rank; one pair gives it nothing
     paired['p'] = float(wilcoxon(difference).pvalue) if len(difference) > 1 else np.nan
 
     return paired
 
 
-def forecast_error_summary(tables, labels):
+def forecast_error_summary(tables, labels, track_differences):
     """
-    Collect the arrival-time error numbers for both arms. Serves `make_forecast_error_figure`.
+    Arrival time error numbers for both arms.
 
-    Parameters
-    ----------
-    tables : dict
-        One `forecast_error_table` per arm.
-    labels : tuple of str
-        (manual, automatic).
-
-    Returns
-    -------
-    dict
-        `labels`; `arms`, per arm `_arm_error_statistics` plus
-        `_forecast_error_correlations` and `_forecast_error_overlap`; and `paired`, the
-        `_forecast_error_paired` comparison the figure itself cannot show.
+    Returns `labels`; `arms`, per arm `_arm_error_statistics` with `correlations`; `paired`, from
+    `_forecast_error_paired`; and `track_difference`, from `_forecast_track_difference`.
     """
 
     summary = {'arms': {}, 'labels': list(labels)}
@@ -2388,58 +2018,27 @@ def forecast_error_summary(tables, labels):
     for label, table in tables.items():
         summary['arms'][label] = {
             **_arm_error_statistics(table),
-            'correlations': _forecast_error_correlations(table),
-            'overlap': _forecast_error_overlap(table)}
+            'correlations': _forecast_error_correlations(table)}
 
     summary['paired'] = _forecast_error_paired(tables, labels)
+    summary['track_difference'] = _forecast_track_difference(tables, summary['paired'],
+                                                             track_differences)
 
     return summary
 
 
-def _forecast_error_scatter_panel(ax, tables, colors, strokes, key, xlabel, font_params,
-                                  annotate=True):
-    """
-    Draw both arms' errors against one quantity the forecast might depend on, with its correlation.
+def _forecast_error_scatter_panel(ax, tables, colors, strokes, key, xlabel, font_params):
+    """Draw both arms' errors against `key`, with ensemble ranges."""
 
-    Serves `make_forecast_error_plot`. Each point carries the range its DBM ensemble spanned.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    tables : dict
-        One `forecast_error_table` per arm.
-    colors, strokes : dict
-        Per arm, a marker colour and an outline colour or None.
-    key : str
-        Column to plot the error against.
-    xlabel : str
-        Axis label, mathmode allowed.
-    font_params : dict
-        Font sizes.
-    annotate : bool, default=True
-        False drops the correlation boxes, leaving the arms identified by colour and marker alone.
-    """
-
-    for row, (label, table) in enumerate(tables.items()):
+    for label, table in tables.items():
         ax.errorbar(table[key], table['error'],
                     yerr=[table['error_low'], table['error_high']],
                     fmt='none', ecolor=strokes[label] or colors[label], elinewidth=0.9, alpha=0.45,
                     capsize=2, capthick=0.9, zorder=1)
 
-        ax.scatter(table[key], table['error'], s=42, alpha=0.8, color=colors[label],
-                   marker=VERIFICATION_MARKERS.get(label, 'o'),
-                   edgecolor=strokes[label] or 'white',
-                   linewidth=0.6, label=f'{label} (N={len(table)})', zorder=2)
-
-        rho, p_value = spearmanr(table[key], table['error'])
-        # n travels with rho: the same coefficient means something different at n=9 than at n=43
-        if annotate:
-            ax.text(0.97, 0.97 - 0.07 * row,
-                    f'{label}: $\\rho$ = {rho:+.2f}, $p$ = {p_value:.2g} ($n$ = {len(table)})',
-                    transform=ax.transAxes, ha='right', va='top',
-                    color=strokes[label] or colors[label],
-                    fontsize=font_params['legend_fontsize'] - 4)
+        ax.scatter(table[key], table['error'], s=50, alpha=0.8, color=colors[label],
+                   marker=VERIFICATION_MARKERS[label], edgecolor=strokes[label] or 'white',
+                   linewidth=0.6, zorder=2)
 
     ax.axhline(0, color='0.5', lw=0.8, zorder=0)
     ax.set_xlabel(xlabel, fontsize=font_params['label_fontsize'])
@@ -2447,233 +2046,87 @@ def _forecast_error_scatter_panel(ax, tables, colors, strokes, key, xlabel, font
     ax.spines[['top', 'right']].set_visible(False)
 
 
-def _half_violin(ax, position, errors, side, color, width=0.4):
+def _forecast_track_difference_panel(ax, track_difference, color_dict, font_params,
+                                     annotate=True):
     """
-    Draw one side of a split violin, filled and outlined. Serves `_forecast_error_overlap_panel`.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    position : float
-        Abscissa of the group's centre line.
-    errors : numpy.ndarray
-        The group's errors.
-    side : {'left', 'right'}
-        Which half of `position` to draw on.
-    color : str
-        Fill and outline colour.
-    width : float, default=0.4
-        Half-width at the density's peak, in data units.
+    Draw both track-difference measures against the absolute error difference, the first on the
+    left and the second on the right y-axis, with their key above. Negative differences,
+    where the manual forecast is more accurate, are shaded in the manual arm's tint, positive
+    ones in the automatic arm's tint.
     """
 
-    grid = np.linspace(errors.min(), errors.max(), 300)
-    density = gaussian_kde(errors)(grid)
-    density = density / density.max() * width
+    data = track_difference['data']
+    handles = []
+    for axis, (column, label, _, marker, color_key) in zip((ax, ax.twinx()),
+                                                          TRACK_DIFFERENCE_MEASURES):
+        handles.append(axis.scatter(
+            data['abs_error_difference'], data[column], s=70, marker=marker,
+            color=color_dict[color_key], edgecolor='white', linewidth=0.6, zorder=2,
+            label=label))
+        axis.set_ylabel(f'{label} [deg]', fontsize=font_params['label_fontsize'])
+        axis.tick_params(labelsize=font_params['ticks_fontsize'])
+        axis.spines['top'].set_visible(False)
 
-    edge = position - density if side == 'left' else position + density
+    left, right = ax.get_xlim()
+    ax.axvspan(left, 0, color=color_dict['geosphere_midnight_green_15'], lw=0, zorder=0)
+    ax.axvspan(0, right, color=color_dict['geosphere_lime_15'], lw=0, zorder=0)
+    ax.set_xlim(left, right)
+    ax.axvline(0, color='0.5', ls='--', lw=0.8, zorder=0)
+    ax.set_xlabel('$|\\Delta t_\\mathrm{Manual}| - |\\Delta t_\\mathrm{STRUDL}|$ [h]',
+                  fontsize=font_params['label_fontsize'])
 
-    ax.fill_betweenx(grid, np.minimum(edge, position), np.maximum(edge, position),
-                     color=color, alpha=0.25, lw=0, zorder=1)
-    ax.plot(edge, grid, color=color, lw=1.2, alpha=0.9, zorder=1)
-
-
-def _half_points(ax, position, errors, low, high, side, color, rng, stroke=None, width=0.4):
-    """
-    Draw one group's members, each with the range its DBM ensemble spanned.
-
-    Serves `_forecast_error_overlap_panel`.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    position : float
-        Abscissa of the group's centre line.
-    errors, low, high : numpy.ndarray
-        The group's errors and their distance to either end of the ensemble range.
-    side : {'left', 'right'}
-        Which half of `position` to draw on.
-    color : str
-        Marker colour.
-    rng : numpy.random.Generator
-        Jitters the markers off the centre line.
-    stroke : str, optional
-        Marker and bar outline colour; white when None.
-    width : float, default=0.4
-        Greatest jitter, in data units.
-    """
-
-    offset = rng.uniform(0.08 * width, 0.75 * width, len(errors))
-    x = position + (-offset if side == 'left' else offset)
-
-    ax.errorbar(x, errors, yerr=[low, high], fmt='none', ecolor=stroke or color,
-                elinewidth=0.9, alpha=0.45, capsize=2, capthick=0.9, zorder=2)
-    ax.scatter(x, errors, s=42, color=color, alpha=0.9, edgecolor=stroke or 'white',
-               linewidth=0.6, zorder=3)
+    if annotate:
+        ax.legend(handles=handles, fontsize=font_params['legend_fontsize'], loc='lower left',
+                  bbox_to_anchor=(0.0, 1.0 + _LEGEND_ABOVE_Y), ncol=2, frameon=False, markerscale=1.6,
+                  handlelength=1.0, handletextpad=0.4, borderpad=0.0, borderaxespad=0.0)
 
 
-def _half_strip(ax, position, errors, side, color, stroke=None, width=0.4):
-    """
-    Draw a group's median as a bar, in place of a density it is too small to support.
+def _forecast_error_paired_panel(ax, tables, paired, colors, strokes, font_params):
+    """Draw each shared CME's manual and automatic error as a dumbbell, sorted by the manual one."""
 
-    Serves `_forecast_error_overlap_panel`.
+    manual_label, automatic_label = paired['labels']
+    manual, automatic = (tables[label].set_index('cmeID_elevo').loc[paired['cmes'], 'error']
+                         for label in paired['labels'])
 
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    position : float
-        Abscissa of the group's centre line.
-    errors : numpy.ndarray
-        The group's errors.
-    side : {'left', 'right'}
-        Which half of `position` to draw on.
-    color : str
-        Bar colour.
-    stroke : str, optional
-        Outline colour; none when None.
-    width : float, default=0.4
-        Half-width of the bar, in data units.
-    """
+    order = manual.sort_values().index
+    rows = np.arange(len(order))
 
-    ax.hlines(np.median(errors),
-              position - 0.75 * width if side == 'left' else position,
-              position if side == 'left' else position + 0.75 * width,
-              color=color, lw=2.0, zorder=4, path_effects=_outline(stroke, 2.0))
+    ax.hlines(rows, np.minimum(manual[order], automatic[order]),
+              np.maximum(manual[order], automatic[order]), color='0.6', lw=1.2, zorder=1)
 
-
-def _forecast_error_overlap_panel(ax, tables, colors, strokes, labels, font_params, seed=4,
-                                  annotate=True):
-    """
-    Draw the error split by whether the CME shared the field with an obscuring one.
-
-    Serves `make_forecast_error_plot`. Every forecast is drawn as its own point. A group of at
-    least MIN_VIOLIN_N gets a density behind its points, a smaller one a median bar, so the two
-    arms may carry different backdrops in the same panel.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    tables : dict
-        One `forecast_error_table` per arm.
-    colors, strokes : dict
-        Per arm, a fill colour and an outline colour or None.
-    labels : tuple of str
-        (manual, automatic); the first is drawn on the left of each position.
-    font_params : dict
-        Font sizes.
-    seed : int, default=4
-        Seeds the point jitter, so the panel is the same on every run.
-    annotate : bool, default=True
-        False drops the group counts.
-    """
-
-    rng = np.random.default_rng(seed)
-    manual_label, automatic_label = labels
-
-    for position, (group_name, flag) in enumerate(FORECAST_ERROR_GROUPS):
-        for label, side in ((manual_label, 'left'), (automatic_label, 'right')):
-            group = tables[label].loc[tables[label]['overlapping'] == flag]
-            errors = group['error'].to_numpy(float)
-
-            if len(errors) == 0:
-                continue
-
-            if len(errors) >= MIN_VIOLIN_N:
-                _half_violin(ax, position, errors, side, colors[label])
-            else:
-                _half_strip(ax, position, errors, side, colors[label], strokes[label])
-
-            _half_points(ax, position, errors, group['error_low'].to_numpy(float),
-                         group['error_high'].to_numpy(float), side, colors[label], rng,
-                         strokes[label])
-
-            if annotate:
-                ax.text(position + (-0.2 if side == 'left' else 0.2), 0.02, f'n={len(errors)}',
-                        transform=ax.get_xaxis_transform(), ha='center', va='bottom',
-                        fontsize=font_params['ticks_fontsize'] - 2)
-
-    ax.axhline(0, color='0.5', lw=0.8, zorder=0)
-    ax.set_xticks(range(len(FORECAST_ERROR_GROUPS)),
-                  [name for name, _ in FORECAST_ERROR_GROUPS])
-    ax.set_xlim(-0.6, len(FORECAST_ERROR_GROUPS) - 0.4)
-    ax.tick_params(labelsize=font_params['ticks_fontsize'])
-    ax.spines[['top', 'right']].set_visible(False)
-
-
-def _forecast_error_ecdf_panel(ax, tables, colors, strokes, font_params, annotate=True):
-    """
-    Draw each arm's error distribution as an empirical CDF, with its mean.
-
-    Serves `make_forecast_error_plot`. Unsmoothed: over the automatic arm's handful of events a
-    kernel density says more about the bandwidth than about the forecast, while an ECDF is exact at
-    any sample size and puts both arms on one axis.
-
-    Parameters
-    ----------
-    ax : matplotlib.axes.Axes
-        Axes to draw into.
-    tables : dict
-        One `forecast_error_table` per arm.
-    colors, strokes : dict
-        Per arm, a line colour and an outline colour or None.
-    font_params : dict
-        Font sizes.
-    annotate : bool, default=True
-        False drops the legend, which is what carries the two means.
-    """
-
-    for label, table in tables.items():
-        errors = np.sort(table['error'].to_numpy(float))
-        # closed at both ends, so the curve starts at zero rather than partway up
-        ax.step(np.concatenate(([errors[0]], errors, [errors[-1]])),
-                np.concatenate(([0.0], np.arange(1, len(errors) + 1) / len(errors), [1.0])),
-                where='post', color=colors[label], lw=2.2,
-                path_effects=_outline(strokes[label], 2.2),
-                label=f'{label} (N={len(errors)}, ME = {errors.mean():+.1f} h)')
-
-        ax.axvline(errors.mean(), color=colors[label], ls='--', lw=1.4, alpha=0.8,
-                   path_effects=_outline(strokes[label], 1.4))
+    for label, errors in ((manual_label, manual[order]), (automatic_label, automatic[order])):
+        ax.scatter(errors, rows, s=90, color=colors[label], marker=VERIFICATION_MARKERS[label],
+                   edgecolor=strokes[label] or 'white', linewidth=0.8, zorder=2)
 
     ax.axvline(0, color='0.5', lw=0.8, zorder=0)
-    ax.set_ylim(0, 1.0)
-    ax.set_xlabel('Arrival time error [h] (predicted $-$ in situ)',
-                  fontsize=font_params['label_fontsize'])
-    ax.set_ylabel('Cumulative fraction', fontsize=font_params['label_fontsize'])
+    ax.set_yticks(rows, labels=[])
+    ax.set_ylim(-0.8, len(rows) - 0.2)
+    ax.set_xlabel('Arrival time error [h]', fontsize=font_params['label_fontsize'])
+    ax.set_ylabel('CMEs', fontsize=font_params['label_fontsize'])
     ax.tick_params(labelsize=font_params['ticks_fontsize'])
-    if annotate:
-        ax.legend(fontsize=font_params['legend_fontsize'] - 3, loc='upper left', frameon=False)
     ax.spines[['top', 'right']].set_visible(False)
 
 
-def make_forecast_error_plot(tables, labels, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
+def _arm_legend(fig, tables, colors, strokes, font_params, y=1.0):
+    """Add a figure-wide legend naming each forecast arm, its marker and its size."""
+
+    handles = [Line2D([], [], ls='none', marker=VERIFICATION_MARKERS[label], ms=16,
+                      color=colors[label], markeredgecolor=strokes[label] or 'white',
+                      label=f'{label} (N = {len(table)})')
+               for label, table in tables.items()]
+
+    return fig.legend(handles=handles, loc='upper center', bbox_to_anchor=(0.5, y), ncol=2,
+                      frameon=False, fontsize=font_params['legend_fontsize'])
+
+
+def make_forecast_error_plot(tables, summary, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
                              stem='forecast_error', annotate=True):
     """
-    Draw the four-panel arrival time error figure for the manual and the automatic arm.
+    Draw the four-panel arrival time error figure for the manual and automatic arms.
 
-    Where the performance diagram says how often each arm was right, this says by how much it was
-    wrong and against what. The automatic arm reaches few scoreable forecasts, so every panel is
-    built to keep a handful of points legible as a handful: the scatter panels carry the n beside
-    each correlation, the overlap panel falls back to drawing its members, and the distribution
-    panel is an ECDF rather than a density. Saves `stem`.pdf and .png.
-
-    Parameters
-    ----------
-    tables : dict
-        One `forecast_error_table` per arm.
-    labels : tuple of str
-        (manual, automatic).
-    color_dict, font_params : dict
-        Palette and font sizes.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
-    stem : str, default='forecast_error'
-        Filename stem, without extension.
-    annotate : bool, default=True
-        Passed to each panel; False also drops the panel letters and the extra headroom the
-        correlation boxes need.
+    (a), (b): error against speed and half-width. (c): the two arms' errors on the CMEs both
+    forecast. (d): how far their tracks differ against how far their forecasts differ. `summary`
+    comes from `forecast_error_summary`.
     """
 
     colors = {label: color_dict[VERIFICATION_COLOR_KEYS[label]] for label in tables}
@@ -2681,96 +2134,56 @@ def make_forecast_error_plot(tables, labels, color_dict, font_params, SAVE_PLOT_
                       if label in VERIFICATION_STROKE_KEYS else None
                for label in tables}
 
-    fig = plt.figure(figsize=(13, 11))
-    grid = fig.add_gridspec(2, 2, hspace=0.28, wspace=0.22)
+    figsize = (13, 12)
+    font_params = _fonts_for_width(font_params, figsize[0])
+    fig = plt.figure(figsize=figsize)
+    grid = fig.add_gridspec(2, 2, hspace=0.42, wspace=0.34, top=0.91)
     ax_speed = fig.add_subplot(grid[0, 0])
-    ax_separation = fig.add_subplot(grid[0, 1], sharey=ax_speed)
-    ax_overlap = fig.add_subplot(grid[1, 0])
-    ax_ecdf = fig.add_subplot(grid[1, 1])
+    ax_halfwidth = fig.add_subplot(grid[0, 1], sharey=ax_speed)
+    ax_paired = fig.add_subplot(grid[1, 0])
+    ax_tracks = fig.add_subplot(grid[1, 1])
 
-    for ax, (key, xlabel, _) in zip((ax_speed, ax_separation), FORECAST_ERROR_AXES):
-        _forecast_error_scatter_panel(ax, tables, colors, strokes, key, xlabel, font_params,
-                                      annotate=annotate)
+    for ax, (key, xlabel, _) in zip((ax_speed, ax_halfwidth), FORECAST_ERROR_AXES):
+        _forecast_error_scatter_panel(ax, tables, colors, strokes, key, xlabel, font_params)
 
-    _forecast_error_overlap_panel(ax_overlap, tables, colors, strokes, labels, font_params,
-                                  annotate=annotate)
-    _forecast_error_ecdf_panel(ax_ecdf, tables, colors, strokes, font_params, annotate=annotate)
+    _forecast_error_paired_panel(ax_paired, tables, summary['paired'], colors, strokes,
+                                 font_params)
+    _forecast_track_difference_panel(ax_tracks, summary['track_difference'], color_dict,
+                                     font_params, annotate=annotate)
 
-    error_label = 'Arrival time error [h]\n(predicted $-$ in situ)'
-    for ax in (ax_speed, ax_overlap):
-        ax.set_ylabel(error_label, fontsize=font_params['label_fontsize'])
-
-    # the error is nothing like symmetric about zero, so the limits come from the data. The
-    # annotated figure needs the extra top margin for the correlation boxes.
-    errors = np.concatenate([table['error'].to_numpy(float) for table in tables.values()])
-    low = np.concatenate([(table['error'] - table['error_low']).to_numpy(float)
-                          for table in tables.values()])
-    high = np.concatenate([(table['error'] + table['error_high']).to_numpy(float)
-                           for table in tables.values()])
-
-    span = errors.max() - errors.min()
-    ax_speed.set_ylim(low.min() - 0.12 * span, high.max() + (0.30 if annotate else 0.12) * span)
-
-    # panel (d) carries no bars, so it keeps the bare extent of the errors
-    ax_ecdf.set_xlim(errors.min() - 0.12 * span, errors.max() + 0.12 * span)
-
-    # padded on its own drawn extent: the violins already run past the largest error
-    ax_overlap.set_ylim(min(ax_overlap.get_ylim()[0], low.min() - 0.12 * span),
-                            max(ax_overlap.get_ylim()[1], high.max() + 0.08 * span))
-
-    plt.setp(ax_separation.get_yticklabels(), visible=False)
+    ax_speed.set_ylabel('Arrival time error [h]',
+                        fontsize=font_params['label_fontsize'])
+    plt.setp(ax_halfwidth.get_yticklabels(), visible=False)
 
     if annotate:
-        _place_panel_letters(fig, [(ax_speed, 'a'), (ax_separation, 'b'),
-                                   (ax_overlap, 'c'), (ax_ecdf, 'd')], font_params)
+        _arm_legend(fig, tables, colors, strokes, font_params)
+        _place_panel_letters(fig, [(ax_speed, 'a'), (ax_halfwidth, 'b'),
+                                   (ax_paired, 'c'), (ax_tracks, 'd')], font_params)
 
     fig.savefig(f'{SAVE_PLOT_PAPER_PATH}{stem}.pdf', bbox_inches='tight')
     fig.savefig(f'{SAVE_PLOT_PAPER_PATH}{stem}.png', dpi=300, bbox_inches='tight')
     plt.close(fig)
 
 
-def make_forecast_error_figure(manual_df, strudl_df, overlaps_path, pipeline_label_dict,
+def make_forecast_error_figure(manual_df, strudl_df, paired_tracks_path, pipeline_label_dict,
                                color_dict, font_params, SAVE_PLOT_PAPER_PATH,
                                stem='forecast_error', annotate=True):
     """
-    Assemble both forecast arms, draw the error figure and return its numbers.
+    Build both arms' error tables, draw the error figure and return `forecast_error_summary`.
 
-    Parameters
-    ----------
-    manual_df, strudl_df : pandas.DataFrame
-        The manually corrected and the automatic arm, from `load_forecast_results`.
-    overlaps_path : str
-        Passed to `_overlapping_cme_ids`.
-    pipeline_label_dict : dict
-        `elevohi_corrected_label` and `elevohi_uncorrected_label`, the arms' names on the figure.
-    color_dict, font_params : dict
-        Palette and font sizes.
-    SAVE_PLOT_PAPER_PATH : str
-        Directory to write into, trailing separator included.
-    stem : str, default='forecast_error'
-        Filename stem; the un-annotated run appends `_bare`.
-    annotate : bool, default=True
-        False drops the correlation boxes, the group counts, the legend and the panel letters, and
-        writes under the `_bare` name. The returned summary is the same either way, the bootstraps
-        being seeded.
-
-    Returns
-    -------
-    dict
-        As `forecast_error_summary`.
+    `annotate=False` drops the statistics above the panels, the legend and the panel letters and
+    writes `<stem>_bare`.
     """
-
-    overlapping_ids = _overlapping_cme_ids(overlaps_path)['overlapping_ids']
 
     labels = (pipeline_label_dict['elevohi_corrected_label'],
               pipeline_label_dict['elevohi_uncorrected_label'])
 
-    tables = {labels[0]: forecast_error_table(manual_df, overlapping_ids),
-              labels[1]: forecast_error_table(strudl_df, overlapping_ids)}
+    tables = {labels[0]: forecast_error_table(manual_df),
+              labels[1]: forecast_error_table(strudl_df)}
 
-    summary = forecast_error_summary(tables, labels)
+    summary = forecast_error_summary(tables, labels, _track_differences(paired_tracks_path))
 
-    make_forecast_error_plot(tables, labels, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
+    make_forecast_error_plot(tables, summary, color_dict, font_params, SAVE_PLOT_PAPER_PATH,
                              stem=stem if annotate else f'{stem}_bare', annotate=annotate)
 
     return summary
@@ -2778,21 +2191,9 @@ def make_forecast_error_figure(manual_df, strudl_df, overlaps_path, pipeline_lab
 
 def load_forecast_results(path):
     """
-    Read a forecast results table, renaming the columns the scoring code expects.
+    Read an ELEvoHI ensemble results file, normalising the observed-arrival column name.
 
-    Parameters
-    ----------
-    path : str
-        Path to an ELEvoHI ensemble results JSON file.
-
-    Returns
-    -------
-    pandas.DataFrame
-
-    Raises
-    ------
-    ValueError
-        If the file predates the `forecast_outcome` field.
+    Raises ValueError if the file predates the `forecast_outcome` field.
     """
 
     df = pd.read_json(path)
@@ -2805,10 +2206,6 @@ def load_forecast_results(path):
 
     return df
 
-
-# ---------------------------------------------------------------------------------------------
-# LaTeX tables for the manuscript
-# ---------------------------------------------------------------------------------------------
 
 ALERT_MODELS = (('Ellipse', 'Ellipse'), ('Ellipse + STRUDL', 'STRUDL + Ellipse'))
 
@@ -2824,22 +2221,7 @@ ALERT_METRICS = (('POD', 'Hit rate (POD)', '1'),
 
 
 def _latex_table(caption, label, colspec, body):
-    """
-    Wrap table rows in a booktabs float. Serves the three table writers.
-
-    Parameters
-    ----------
-    caption, label : str
-        Caption text and `\ref` label.
-    colspec : str
-        Column specification of the tabular.
-    body : list of str
-        Rows between the top and bottom rules, each already ending in a LaTeX row break.
-
-    Returns
-    -------
-    str
-    """
+    """Wrap `body` rows in a booktabs table float."""
 
     return '\n'.join(['% written by make_paper_plots.py, do not edit by hand',
                       r'% requires \usepackage{booktabs}',
@@ -2857,22 +2239,13 @@ def _latex_table(caption, label, colspec, body):
 
 
 def _row(cells):
-    """One LaTeX table row from `cells`. Serves the three table writers."""
+    """One LaTeX table row."""
 
     return ' & '.join(cells) + r' \\'
 
 
 def write_strudl_detection_table(prepared, save_path):
-    """
-    Write the STRUDL detection table as strudl_detection_table.txt.
-
-    Parameters
-    ----------
-    prepared : dict
-        Output of `_fn_analysis_populations`.
-    save_path : str
-        Directory to write into, trailing separator included.
-    """
+    """Write strudl_detection_table.txt from `_fn_analysis_populations` output."""
 
     counts = _fn_analysis_summary(prepared)
     n_tp, n_fp, n_fn = counts['n_tp'], counts['n_fp'], counts['n_fn']
@@ -2896,16 +2269,7 @@ def write_strudl_detection_table(prepared, save_path):
 
 
 def write_alert_table(summary, save_path):
-    """
-    Write the alerting contingency table as alert_table.txt.
-
-    Parameters
-    ----------
-    summary : dict
-        Output of `geometry_skill_summary`. The reference model is not shown.
-    save_path : str
-        Directory to write into, trailing separator included.
-    """
+    """Write alert_table.txt from `geometry_skill_summary` output, without the reference model."""
 
     models = [summary['models'][key] for key, _ in ALERT_MODELS]
 
@@ -2924,8 +2288,32 @@ def write_alert_table(summary, save_path):
                                   'tab:alert', 'lrrr', body))
 
 
+def write_alert_extra_results(summary, save_path):
+    """Append the alert population and the reference model, which alert_table.txt leaves out."""
+
+    population = summary['population']
+    reference = summary['models'][summary['reference']]
+
+    explanation = ('Earth-arrival alert of the performance diagram, scored over the DONKI CMEs that '
+                   'could appear in the STEREO-A HI-1 field of view. An arrival is a DONKI IPS at '
+                   'Earth linked to the CME. Arrivals outside the population are CMEs with a linked '
+                   'Earth IPS that could not appear in HI-1A, so no model here can forecast them. '
+                   f'The {summary["reference"]} reference predicts an arrival for every CME with a '
+                   'STRUDL match; it is plotted, but left out of alert_table.txt.')
+
+    append_extra_results(save_path, 'Earth-arrival alert', explanation,
+                         [('CMEs that could appear in HI-1A', population['n_visible']),
+                          ('Earth arrivals among them', population['n_arrived']),
+                          ('Earth arrivals outside the population',
+                           population['set_totals'][GEOMETRY_OBSERVED] - population['n_arrived']),
+                          *[(f"{summary['reference']} {cell}", reference[cell])
+                            for cell in ('H', 'M', 'FA', 'CR')],
+                          *[(f"{summary['reference']} {score}", f'{reference[score]:.3f}')
+                            for score in ('POD', 'SR', 'CSI', 'bias')]])
+
+
 def _error_with_ci(errors, key):
-    """One MAE or ME cell with its confidence interval. Serves `write_forecast_table`."""
+    """One MAE or ME table cell with its confidence interval."""
 
     low, high = errors[f'{key}_ci']
 
@@ -2933,7 +2321,7 @@ def _error_with_ci(errors, key):
 
 
 def _forecast_table_section(title, arms, labels):
-    """One section of the forecast table. Serves `write_forecast_table`."""
+    """One titled section of the forecast table."""
 
     stats = [arms[label] for label in labels]
 
@@ -2945,16 +2333,7 @@ def _forecast_table_section(title, arms, labels):
 
 
 def write_forecast_table(summary, save_path):
-    """
-    Write the arrival-time forecast table as forecast_table.txt.
-
-    Parameters
-    ----------
-    summary : dict
-        Output of `forecast_error_summary`.
-    save_path : str
-        Directory to write into, trailing separator included.
-    """
+    """Write forecast_table.txt from `forecast_error_summary` output."""
 
     labels = summary['labels']
 
@@ -2971,133 +2350,194 @@ def write_forecast_table(summary, save_path):
                                   'tab:forecast', 'lrr', body))
 
 
+def write_forecast_extra_results(summary, save_path):
+    """Append the correlation, paired and track-difference numbers of the forecast error figure."""
+
+    labels = summary['labels']
+    paired = summary['paired']
+    track_difference = summary['track_difference']
+
+    explanation = ('Arrival time errors (predicted minus in situ) of the forecasts with both a '
+                   'predicted and an observed arrival. Spearman rho relates each arm\'s error to '
+                   'the CME parameters of panels (a) and (b). Common events are the CMEs both arms '
+                   f'forecast; differences are {labels[1]} minus {labels[0]}, tested with the '
+                   'Wilcoxon signed-rank test. The absolute error difference is the absolute '
+                   f'arrival time error of {labels[0]} minus that of {labels[1]} on the common '
+                   'events (negative: Manual more accurate), related by '
+                   'Spearman rho to the mean |Manual - STRUDL| elongation over the time both tracks '
+                   'share and to the Manual minus the STRUDL maximum elongation.')
+
+    metrics = [(f'{label}: Spearman rho of the error with {plain}',
+                f"{correlation['rho']:+.2f}, p = {_format_p(correlation['p'])} "
+                f"(n = {correlation['n']})")
+               for label in labels for key, _, plain in FORECAST_ERROR_AXES
+               for correlation in [summary['arms'][label]['correlations'][key]]]
+    metrics += [('Common events', paired['n']),
+                ('Median difference', f"{paired['median_difference']:+.1f} h"),
+                ('Mean difference', f"{paired['mean_difference']:+.1f} h"),
+                ('Wilcoxon signed-rank p', _format_p(paired['p']))]
+    metrics += [(f'{label} MAE on common events', f"{paired['arms'][label]['errors']['MAE']:.1f} h")
+                for label in labels]
+    metrics += [(f'Spearman rho of the absolute error difference with the {plain}',
+                 f"{correlation['rho']:+.2f}, p = {_format_p(correlation['p'])} "
+                 f"(n = {correlation['n']})")
+                for column, _, plain, *_ in TRACK_DIFFERENCE_MEASURES
+                for correlation in [track_difference['correlations'][column]]]
+
+    append_extra_results(save_path, 'Arrival time error', explanation, metrics)
+
+
+def append_extra_results(save_path, title, explanation, metrics):
+    """Append one section of `name: value` lines to extra_results.txt, for numbers quoted in the text."""
+
+    with open(f'{save_path}extra_results.txt', 'a') as handle:
+        handle.write('\n'.join([title, explanation, '', *[f'{name}: {value}' for name, value in metrics], '', '']))
+
+
+def write_helcats_extra_results(statistics_path, save_path):
+    """Append the STRUDL-vs-HELCATS detection statistics from `get_helcats_strudl_statistics`."""
+
+    with open(statistics_path) as handle:
+        stats = json.load(handle)
+
+    start, end = (time[:10] for time in stats['timeframe'])
+
+    explanation = (f'STRUDL CMEs matched one-to-one against the HELCATS WP3 (HIGeoCAT) STEREO-A '
+                   f'time-elongation tracks from {start} to {end}. A pair matches when the tracks '
+                   'overlap in time by at least 25 % and their mean elongation along the HELCATS '
+                   'position angle (+-2 deg) differs by at most 4 deg. Total CMEs is the number of '
+                   'HELCATS CMEs (TP + FN). True positives are matched pairs, false positives STRUDL '
+                   'CMEs without a HELCATS match, false negatives HELCATS CMEs without a STRUDL '
+                   'match. Precision = TP / (TP + FP), recall = TP / (TP + FN). The start- and '
+                   'end-time differences are the mean absolute differences between the first and '
+                   'last frame times of the matched tracks.')
+
+    append_extra_results(save_path, 'STRUDL detection against HELCATS', explanation,
+                         [('Total CMEs', stats['totalCmes']),
+                          ('True Positives', stats['truePositives']),
+                          ('False Positives', stats['falsePositives']),
+                          ('False Negatives', stats['falseNegatives']),
+                          ('Precision', f"{stats['precision']:.2f}"),
+                          ('Recall', f"{stats['recall']:.2f}"),
+                          ('Mean start-time difference', f"{stats['meanStartErrorHours']:.2f} h"),
+                          ('Mean end-time difference', f"{stats['meanEndErrorHours']:.2f} h")])
+
+
+def write_tracking_extra_results(paired_tracks_path, summary, save_path):
+    """Append the track counts and headline numbers of `make_strudl_tracking_performance_plot`."""
+
+    paired_df = pd.read_json(paired_tracks_path)
+
+    explanation = ('Hand-corrected (manual) STEREO-A HI-1 time-elongation tracks of DONKI CMEs '
+                   'paired with the automatic STRUDL track of the same CME. A STRUDL ID means STRUDL '
+                   'detected the CME; a usable STRUDL track also survives the ecliptic-correction and '
+                   'Earth-position-angle cuts, and only those tracks enter the figure. Matched points '
+                   'are STRUDL time steps within the time range both tracks share, with the manual '
+                   'elongation interpolated onto them. Retention is the share of manual tracks '
+                   'covering an elongation whose STRUDL track covers it too, with a 95 % bootstrap '
+                   'interval over tracks; n is the number of manual tracks covering that elongation. '
+                   'The residual is Manual minus STRUDL elongation over all matched points.')
+
+    retention = [(f'Retention at {elongation} deg',
+                  f"{values['retention'] * 100:.0f} % [{values['ci_low'] * 100:.0f}, "
+                  f"{values['ci_high'] * 100:.0f}] (n = {values['n_manual']})")
+                 for elongation, values in summary['retention'].items()]
+
+    append_extra_results(save_path, 'STRUDL tracking against manual tracks', explanation,
+                         [('Manual tracks', len(paired_df)),
+                          ('Manual tracks with a STRUDL ID', int(paired_df['cmeID_strudl'].notna().sum())),
+                          ('Manual tracks with a usable STRUDL track', summary['n_events']),
+                          ('Matched track points', summary['n_matched_points']),
+                          *retention,
+                          ('Median residual', f"{summary['median_residual']:.2f} deg")])
+
+
 if __name__ == '__main__':
 
-    SAVE_PLOTS = True
     SAVE_PLOT_PAPER_PATH = 'paper_plots/'
-    # the un-annotated copies, whose numbers the manuscript text carries instead
+    # copies without annotations, whose numbers the manuscript text carries instead
     SAVE_PLOT_PAPER_BARE_PATH = 'paper_plots/paper_plots_bare/'
 
-    geosphere_purple = '#701F80'
-    geosphere_green = '#75CC41'
-    geosphere_yellow = '#F9F200'
-    geosphere_orange = '#F29707'
-    my_pink = '#FF69B4'
-
-    # the corporate design document's two palettes, each base colour with its 70 / 40 / 15 %
-    # tints over white
-    geosphere_midnight_green = '#052E37'
-    geosphere_midnight_green_70 = '#546D73'
-    geosphere_midnight_green_40 = '#9DABAE'
-    geosphere_midnight_green_15 = '#DAE0E1'
-
-    geosphere_lime = '#BFCE40'
-    geosphere_lime_70 = '#D2DD65'
-    geosphere_lime_40 = '#E5ECA3'
-    geosphere_lime_15 = '#F6F8DC'
-    # 40 % of Lime over black, not in the design document, which gives tints and no shades
-    geosphere_lime_shade = '#4C521A'
-
-    # only used by the Venn diagram, see VENN_SET_COLOR_KEYS
-    venn_blue = '#2A78D6'
-    venn_red = '#B22222'
-
-    # Lime and Midnight Green in equal parts, for the performance diagram's combined model
-    geosphere_lime_midnight_mix = '#627E3C'
-
-    # the retired verification palette, kept for the unused 'ELEvo' slot of
-    # VERIFICATION_COLOR_KEYS against a third pipeline being scored
-    verification_elevo = '#CC2C01'
-    verification_strudl = '#5833FE'
-    verification_manual = '#5AE291'
-
     color_dict = {
-        "geosphere_purple": geosphere_purple,
-        "geosphere_green": geosphere_green,
-        "geosphere_yellow": geosphere_yellow,
-        "geosphere_orange": geosphere_orange,
-        "my_pink": my_pink,
-        "geosphere_midnight_green": geosphere_midnight_green,
-        "geosphere_midnight_green_70": geosphere_midnight_green_70,
-        "geosphere_midnight_green_40": geosphere_midnight_green_40,
-        "geosphere_midnight_green_15": geosphere_midnight_green_15,
-        "geosphere_lime": geosphere_lime,
-        "geosphere_lime_70": geosphere_lime_70,
-        "geosphere_lime_40": geosphere_lime_40,
-        "geosphere_lime_15": geosphere_lime_15,
-        "geosphere_lime_shade": geosphere_lime_shade,
-        "venn_blue": venn_blue,
-        "venn_red": venn_red,
-        "geosphere_lime_midnight_mix": geosphere_lime_midnight_mix,
-        "verification_elevo": verification_elevo,
-        "verification_strudl": verification_strudl,
-        "verification_manual": verification_manual
+        "geosphere_purple": '#701F80',
+        "geosphere_violet": '#5833FE',
+        "geosphere_yellow": '#F9F200',
+        "geosphere_orange": '#F29707',
+        # corporate design palette, with 70 / 40 / 15 % tints over white
+        "geosphere_midnight_green": '#052E37',
+        "geosphere_midnight_green_70": '#546D73',
+        "geosphere_midnight_green_40": '#9DABAE',
+        "geosphere_midnight_green_15": '#DAE0E1',
+        "geosphere_lime": '#BFCE40',
+        "geosphere_lime_15": '#F6F8DC',
+        # 40 % Lime over black; the design document gives tints only
+        "geosphere_lime_shade": '#4C521A',
+        # Lime and Midnight Green in equal parts
+        "geosphere_lime_midnight_mix": '#627E3C',
     }
 
+    # sizes as printed; each figure scales them by its width against PRINT_WIDTH_IN
+    font_params = {'ticks_fontsize': 8,
+                   'annotation_fontsize': 8,
+                   'legend_fontsize': 9,
+                   'label_fontsize': 10,
+                   'heading_fontsize': 11}
 
-    legend_fontsize = 15
-    ticks_fontsize = 14
-    label_fontsize = 15
-
-    font_params = {'legend_fontsize': legend_fontsize,
-                   'label_fontsize': label_fontsize,
-                   'ticks_fontsize': ticks_fontsize}
-    
-    # the bare path is nested inside the other, so this creates both
+    # creates SAVE_PLOT_PAPER_PATH too
     os.makedirs(SAVE_PLOT_PAPER_BARE_PATH, exist_ok=True)
+
+    # every run rebuilds extra_results.txt, whose sections are only ever appended
+    if os.path.exists(SAVE_PLOT_PAPER_PATH + 'extra_results.txt'):
+        os.remove(SAVE_PLOT_PAPER_PATH + 'extra_results.txt')
+
+    write_helcats_extra_results('STRUDL_Tracking_Analysis/data/HELCATS_strudl_match_statistics.json',
+                                SAVE_PLOT_PAPER_PATH)
 
     DATA_DONKI_PATH = 'STRUDL_Tracking_Analysis/data/DONKI_cme_analyses_matched.json'
 
-    donki_df_dedupe, donki_df_filtered = load_donki_data(DATA_DONKI_PATH)
+    donki_df_dedupe = load_donki_data(DATA_DONKI_PATH)
 
     DATA_STRUDL_CMES_PATH = 'STRUDL_Tracking_Analysis/data/STRUDL_cmes.json'
     DATA_OVERLAPS_PATH = 'STRUDL_Tracking_Analysis/data/DONKI_cme_hi1_overlaps.json'
 
-    # built once and shared, since it queries JPL Horizons for the STEREO-A position
+    # built once, since it queries JPL Horizons
     fn_analysis_prepared = _fn_analysis_populations(donki_df_dedupe,
                                                     strudl_cmes_path=DATA_STRUDL_CMES_PATH,
                                                     overlaps_path=DATA_OVERLAPS_PATH)
 
-    fn_analysis_summary_v2 = make_strudl_fn_analysis_plot_v2(donki_df_dedupe,
-                                                             strudl_cmes_path=DATA_STRUDL_CMES_PATH,
-                                                             overlaps_path=DATA_OVERLAPS_PATH,
-                                                             color_dict=color_dict,
-                                                             font_params=font_params,
-                                                             SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH,
-                                                             bin_width_deg=45.0,
-                                                             prepared=fn_analysis_prepared)
-
-    # the same figure without the key, the panel letters or the statistics boxes
-    make_strudl_fn_analysis_plot_v2(donki_df_dedupe,
-                                    strudl_cmes_path=DATA_STRUDL_CMES_PATH,
-                                    overlaps_path=DATA_OVERLAPS_PATH,
-                                    color_dict=color_dict,
-                                    font_params=font_params,
-                                    SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_BARE_PATH,
-                                    bin_width_deg=45.0,
-                                    prepared=fn_analysis_prepared,
-                                    annotate=False)
+    for save_path, annotate in ((SAVE_PLOT_PAPER_PATH, True), (SAVE_PLOT_PAPER_BARE_PATH, False)):
+        make_strudl_fn_analysis_plot_v2(fn_analysis_prepared,
+                                        color_dict=color_dict,
+                                        font_params=font_params,
+                                        SAVE_PLOT_PAPER_PATH=save_path,
+                                        bin_width_deg=45.0,
+                                        annotate=annotate)
+        make_strudl_overlap_strata_plot(fn_analysis_prepared,
+                                        color_dict=color_dict,
+                                        font_params=font_params,
+                                        SAVE_PLOT_PAPER_PATH=save_path,
+                                        annotate=annotate)
 
     write_strudl_detection_table(fn_analysis_prepared, SAVE_PLOT_PAPER_PATH)
 
     DATA_PAIRED_TRACKS_PATH = 'STRUDL_Tracking_Analysis/data/manual_vs_strudl_tracks.json'
 
-    tracking_profiles_summary = make_strudl_tracking_performance_plot(
-        paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
-        color_dict=color_dict,
-        font_params=font_params,
-        SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
+    tracking_summary = make_strudl_tracking_performance_plot(paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
+                                                             color_dict=color_dict,
+                                                             font_params=font_params,
+                                                             SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
 
-    # make Figure 1
-    venn_regions, venn_totals = make_donki_venn_plot(donki_df_dedupe, color_dict=color_dict, font_params=font_params, SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
+    write_tracking_extra_results(DATA_PAIRED_TRACKS_PATH, tracking_summary, SAVE_PLOT_PAPER_PATH)
 
-    # scored on the Venn masks, so the diagram and the Venn figure cannot disagree
+    make_donki_venn_plot(donki_df_dedupe, color_dict=color_dict, font_params=font_params, SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
+
     contingency = geometry_skill_summary(donki_df_dedupe)
 
     make_performance_diagram(contingency, color_dict=color_dict, font_params=font_params,
                              SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
 
     write_alert_table(contingency, SAVE_PLOT_PAPER_PATH)
+    write_alert_extra_results(contingency, SAVE_PLOT_PAPER_PATH)
 
     pipeline_label_dict = {
         "elevohi_uncorrected_label": "STRUDL-ELEvoHI",
@@ -3108,17 +2548,15 @@ if __name__ == '__main__':
     manual_df = load_forecast_results('ELEvoHI/results/elevohi_ensembles_results_cleaned.json')
 
     forecast_error = make_forecast_error_figure(
-        manual_df, strudl_df, overlaps_path=DATA_OVERLAPS_PATH,
+        manual_df, strudl_df, paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
         pipeline_label_dict=pipeline_label_dict, color_dict=color_dict,
         font_params=font_params, SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
 
-    # the same figure without the correlation boxes, the counts, the legend or the panel letters
     make_forecast_error_figure(
-        manual_df, strudl_df, overlaps_path=DATA_OVERLAPS_PATH,
+        manual_df, strudl_df, paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
         pipeline_label_dict=pipeline_label_dict, color_dict=color_dict,
         font_params=font_params, SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_BARE_PATH,
         annotate=False)
 
     write_forecast_table(forecast_error, SAVE_PLOT_PAPER_PATH)
-
-
+    write_forecast_extra_results(forecast_error, SAVE_PLOT_PAPER_PATH)

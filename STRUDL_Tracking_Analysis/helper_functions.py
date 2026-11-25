@@ -1,14 +1,15 @@
 import os
+import glob
 import json
-import itertools
 import time
 import datetime
 import requests
 import pandas as pd
 import numpy as np
-import sys
+from collections import defaultdict
 from sunpy.coordinates.ephemeris import get_horizons_coord
 from astropy.coordinates import SkyCoord
+from astropy.io import fits
 from astropy.time import Time
 from astropy import units as u
 from astropy import constants as const
@@ -30,37 +31,28 @@ HI1A_FOV_HALFWIDTH = 20.275 / 2
 HI1A_ELON_MIN = HI1A_BORESIGHT_ELON - HI1A_FOV_HALFWIDTH
 HI1A_ELON_MAX = HI1A_BORESIGHT_ELON + HI1A_FOV_HALFWIDTH
 
-# Mean elongation change per pixel of a HI-1A frame, from the WCS of the processed science
-# images (HPLN-AZP, CDELT 0.019979876). It runs from 0.019006 to 0.019980 deg/px across the
-# field, a 5 per cent spread, and the WCS is static, so one fixed value stands for all frames.
+# mean deg/px from the static WCS of the processed HI-1A images; it varies only 5 % across the field
 HI1A_ELONGATION_PER_PIXEL = 0.019711
 
 # STRUDL sees 128 px frames downsampled from the native 1024 px grid
 STRUDL_DOWNSAMPLE_FACTOR = 8
 
-# Width of a training annotation in pixels of the 128 px grid: a 30 px band on the native grid
-# is 4 px once the mask is resized, and the two disk(2) dilations applied after the resize add
-# 2 px a side each.
+# a 30 px native band is 4 px after resizing, plus 2 px a side from each of two disk(2) dilations
 STRUDL_ANNOTATION_WIDTH_PX = 12.0
 
-# Elongation separation below which two fronts fall inside one annotation band, so STRUDL
-# cannot be expected to resolve them into separate masks. Two bands of width W centred d apart
-# are disjoint only when d > W, so the full band width is the threshold.
+# two annotation bands of width W are disjoint only when their centres are more than W apart,
+# so closer fronts fall in one STRUDL mask
 ELONGATION_SEPARATION_DEG = (STRUDL_ANNOTATION_WIDTH_PX * STRUDL_DOWNSAMPLE_FACTOR
                              * HI1A_ELONGATION_PER_PIXEL)
 
-# Position angle binning of the leading-edge profile. 1 deg suits the surface sampling:
-# resolution=40 gives 1600 points and a CME covers tens of degrees of the field, so a bin
-# holds order 5-20 points.
+# 1 deg bins hold ~5-20 of the 1600 surface points at resolution=40
 PA_BIN_DEG = 1.0
 N_PA_BINS = int(round(360.0 / PA_BIN_DEG))
 
-# plausible spread on DONKI's single-value CME speed, in km/s, as a full width; the half-width
-# SPEED_DELTA_KMS/2 is the 1-sigma speed uncertainty, matching the ELEvo ensemble, which draws
-# its speeds with scale = speed_delta/2 (ELEvo/pred_utils.py). Keep the two in step.
+# full width of the DONKI speed spread; half of it is the 1-sigma the ELEvo ensemble draws with
+# (ELEvo/pred_utils.py), so keep the two in step
 SPEED_DELTA_KMS = 115.0
 
-# minimum starting radius for back-extrapolation of DONKI CME
 MIN_EXTRAPOLATE_RSUN = 1.0
 
 geosphere_purple = '#701F80'
@@ -71,25 +63,12 @@ my_pink = '#FF69B4'
 
 def download_donki_data(file_path, data_type, start_date='2000-01-01', chunk_days=59, max_retries=3, request_delay=0.5):
     """
-    Download DONKI data for the specified data type and save it as a JSON file.
+    Download all DONKI records of `data_type` (e.g. 'CME', 'IPS') since `start_date` to one JSON file.
 
-    The DONKI API caps any single request's date range at 60 days, so the full
-    range is split into consecutive chunks that are requested separately and
-    merged into one JSON array before being written to disk.
-
-    Parameters:
-    - file_path: str, the path where the JSON file will be saved.
-    - data_type: str, the type of DONKI data to download (e.g., 'CME', 'IPS', etc.).
-    - start_date: str, the first date (YYYY-MM-DD) to request data from.
-    - chunk_days: int, number of days per request (inclusive span), must be <= 59 to stay under the API's 60-day limit.
-    - max_retries: int, number of attempts per chunk before giving up.
-    - request_delay: float, seconds to wait between chunk requests.
-
+    The API caps a request at 60 days, so the range is fetched in `chunk_days` chunks (at most 59).
     """
 
-    data_dir = os.path.dirname(file_path)
-    if not os.path.exists(data_dir):
-        os.makedirs(data_dir)
+    os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
     end_date = datetime.datetime.now()
     chunk_start = datetime.datetime.strptime(start_date, "%Y-%m-%d")
@@ -119,12 +98,15 @@ def download_donki_data(file_path, data_type, start_date='2000-01-01', chunk_day
         chunk_start = chunk_end + datetime.timedelta(days=1)
         time.sleep(request_delay)
 
-    # Save merged records as a single JSON file
     with open(file_path, 'w', encoding='utf-8') as f:
         json.dump(all_records, f)
 
 def join_donki_cme_ips_data(donki_df_cmes, donki_df_ips):
     """
+    Attach linked IPS events to each CME and keep only its most accurate analyses.
+
+    Adds 'hasEarthArrival' and 'earthArrivalTime' per CME, and to each kept analysis its
+    'associatedActivityID', 'associatedCMEstartTime' and the raw 'arrivalEllipsePossible' test.
     """
 
     for index, row in donki_df_cmes.iterrows():
@@ -165,6 +147,7 @@ def join_donki_cme_ips_data(donki_df_cmes, donki_df_ips):
     return donki_df_cmes
 
 def get_cme_analyses_df(df_joint):
+    """One row per CME: its leading-edge ('LE') analysis, carrying the CME's Earth arrival."""
 
     all_analyses = []
     for index, row in df_joint.iterrows():
@@ -175,110 +158,30 @@ def get_cme_analyses_df(df_joint):
 
     analyses_df = pd.DataFrame(all_analyses)
 
-    
-    # the shock is kept where one was analysed, falling back to the leading edge otherwise
-    # feature_code_priority = {'SH': 0, 'LE': 1}
     feature_code_priority = {'LE': 0}
     analyses_df['_feature_code_priority'] = analyses_df['featureCode'].map(feature_code_priority)
 
-    # keeps only SH and LE features
     analyses_df = analyses_df.dropna(subset=['_feature_code_priority'])
     analyses_df = analyses_df.sort_values('_feature_code_priority')
 
-    # keeps only the first occurrence of each associatedActivityID (the one with the highest priority featureCode)
     analyses_df = analyses_df.drop_duplicates(subset='associatedActivityID', keep='first')
     analyses_df = analyses_df.drop(columns='_feature_code_priority').reset_index(drop=True)
 
     return analyses_df
 
-def convert_strudl_output(path_to_strudl_dict=None, pa_array=None, use_earth_pa=True,
-                          use_max_elon_pa=False, use_central_pa=False, sc='A',
-                          strudl_dict=None):
+def convert_strudl_output(strudl_dict, use_central_pa=False, sc='A'):
     """
-    Converts the output from a STRUDL dictionary file into a track dictionary, optionally using a provided
-    position angle (PA) array or calculating the Earth's position angle for each CME.
-    Parameters
-    ----------
-    path_to_strudl_dict : str
-        Path to the .npy file containing the STRUDL dictionary with CME data.
-    pa_array : array-like, optional
-        Array of position angles (in degrees) to use for each CME. If provided, must match the number of CMEs
-        in the STRUDL dictionary. If None, Earth's position angle will be used if `use_earth_pa` is True.
-    use_earth_pa : bool, default=True
-        If True, calculates the Earth's position angle for each CME start time using `get_earth_ecliptic`.
-        If False and `pa_array` is None, raises an error.
-    use_max_elon_pa : bool, default=False
-        If True, uses the position angle corresponding to the largest elongation for each CME.
-        Cannot be used simultaneously with `pa_array` or `use_earth_pa`.
-    use_central_pa : bool, default=False
-        If True, uses the midpoint of the front's overall position angle extent for each CME,
-        which is the way HIGeoCAT picks its single J-plot position angle: as near as practicable
-        to the CME apex, rather than to the ecliptic. Needs no ephemeris, unlike `use_earth_pa`.
-        Cannot be used simultaneously with `pa_array`, `use_earth_pa` or `use_max_elon_pa`.
-    sc : str, default='A'
-        Spacecraft identifier to use when calculating Earth's position angle.
-    strudl_dict : dict, optional
-        An already-loaded STRUDL dictionary, used in place of reading `path_to_strudl_dict`.
-        The segmentation file is ~1 GB and is cut at more than one position angle, so callers
-        that need several cuts should load it once and pass it here.
-    Returns
-    -------
+    Cut every STRUDL front at one position angle per CME into a time-elongation track.
 
-    ------
-    SystemExit
-        If more than one of `pa_array` / `use_earth_pa` / `use_max_elon_pa` / `use_central_pa` is
-        set, if the length of `pa_array` does not match the number of CMEs, or if none of them
-        are set.
+    The cut is at Earth's position angle at the CME's first frame, or with `use_central_pa` at
+    the midpoint of the front's PA extent over the whole track, which is how HIGeoCAT picks its
+    J-plot PA. Returns {cme_key: {'track_no', 'time', 'elongation', 'pa', 'sc'}} for CMEs with at
+    least one point within 2 deg of that PA.
     """
 
-    if strudl_dict is None:
-        strudl_dict = np.load(path_to_strudl_dict, allow_pickle=True).item()
+    pa_array = []
 
-    if pa_array is not None and (use_earth_pa or use_max_elon_pa or use_central_pa):
-        sys.exit("Error: Both pa_array and use_earth_pa/use_max_elon_pa/use_central_pa are set.")
-
-    elif sum([bool(use_earth_pa), bool(use_max_elon_pa), bool(use_central_pa)]) > 1:
-        sys.exit("Error: More than one of use_earth_pa/use_max_elon_pa/use_central_pa is set.")
-
-    elif pa_array is not None and len(pa_array) != len(strudl_dict):
-        sys.exit("Error: Length of pa_array does not match number of CMEs in STRUDL dictionary.")
-
-    elif pa_array is None and not (use_earth_pa or use_max_elon_pa or use_central_pa):
-        sys.exit("Error: Neither pa_array nor use_earth_pa/use_max_elon_pa/use_central_pa are set.")
-
-    if use_earth_pa:
-        # get Earth position angle for every time of CME start
-        pa_array = []
-
-        for cme_key in strudl_dict.keys():
-            cme_start_time = strudl_dict[cme_key]['times'][0]
-            earth_pa = get_earth_ecliptic(cme_start_time, sc)
-            pa_array.append(earth_pa)
-
-    elif use_max_elon_pa:
-        # get position angle of largest elongation for every CME
-        pa_array = []
-
-        for cme_key in strudl_dict.keys():
-            max_elon = -np.inf
-            best_pa = None
-
-            for t_ind in range(len(strudl_dict[cme_key]['times'])):
-                pa_temp = strudl_dict[cme_key]['cme_front_wcs'][t_ind][0]
-                elon_temp = strudl_dict[cme_key]['cme_front_wcs'][t_ind][1]
-
-                if np.nanmax(elon_temp) > max_elon:
-                    max_elon = np.nanmax(elon_temp)
-                    best_pa = pa_temp[np.nanargmax(elon_temp)]
-            
-            pa_array.append(best_pa)
-
-    elif use_central_pa:
-        # get the midpoint of the front's position angle extent for every CME, taken over the
-        # whole track rather than per time step so the cut sits at one fixed position angle the
-        # way a HIGeoCAT J-plot does
-        pa_array = []
-
+    if use_central_pa:
         for cme_key in strudl_dict.keys():
             pa_min = np.inf
             pa_max = -np.inf
@@ -290,11 +193,16 @@ def convert_strudl_output(path_to_strudl_dict=None, pa_array=None, use_earth_pa=
 
             pa_array.append((pa_min + pa_max) / 2)
 
+    else:
+        for cme_key in strudl_dict.keys():
+            cme_start_time = strudl_dict[cme_key]['times'][0]
+            earth_pa = get_earth_ecliptic(cme_start_time, sc)
+            pa_array.append(earth_pa)
+
     pa_array = np.array(pa_array)
     
     track_dictionary = {}
 
-    # loop over every CME in STRUDL dictionary and cut along desired position angle
     for cme_ind, cme_key in enumerate(strudl_dict.keys()):
         earth_pa = pa_array[cme_ind]
         elon_temp = []
@@ -307,9 +215,6 @@ def convert_strudl_output(path_to_strudl_dict=None, pa_array=None, use_earth_pa=
             if len(pa_inds) > 0:
                 elon_temp.append(np.nanmean(strudl_dict[cme_key]['cme_front_wcs'][t_ind][1][pa_inds]))
                 time_temp.append(strudl_dict[cme_key]['times'][t_ind])
-
-                if cme_key not in track_dictionary.keys():
-                    track_dictionary[cme_key] = []
 
         if len(time_temp) > 0:
             track_dictionary[cme_key] = {
@@ -324,25 +229,9 @@ def convert_strudl_output(path_to_strudl_dict=None, pa_array=None, use_earth_pa=
 
 def get_stereo_heeq_lon(pos_time, sc, return_radius=False):
     """
-    Get the Heliocentric Earth Equatorial (HEEQ) longitude of a STEREO spacecraft at a given time.
-    Parameters
-    ----------
-    pos_time : astropy.time.Time or str
-        The time at which to obtain the STEREO spacecraft position. Can be an astropy Time object or a string parseable by astropy.
-    sc : str
-        The STEREO spacecraft identifier. Must be either 'A' for STEREO-A or 'B' for STEREO-B.
-    return_radius : bool, default=False
-        If True, also return the spacecraft's heliocentric distance in AU. The batched Horizons
-        query already fetches the full coordinate, so this costs no extra request.
-    Returns
-    -------
-    float
-        The longitude of the STEREO spacecraft in Heliocentric Earth Equatorial (HEEQ) coordinates, in degrees.
-        If `return_radius` is True, a (longitude, radius) tuple of arrays instead.
-    Notes
-    -----
-    This function requires the `get_horizons_coord` function to retrieve the spacecraft position and assumes
-    that `SkyCoord`, `HeliographicStonyhurst`, and `u` (astropy units) are available.
+    HEEQ longitude in degrees of STEREO-`sc` at `pos_time` (one time or a list), as an array.
+
+    With `return_radius`, also its heliocentric distance in AU, from the same Horizons query.
     """
 
     try:
@@ -350,15 +239,8 @@ def get_stereo_heeq_lon(pos_time, sc, return_radius=False):
     except TypeError:
         pos_time = [pos_time]
 
-    # get STEREO position at given time
-    if sc == 'A': 
-        stereo_pos = get_horizons_coord('STEREO-A', pos_time)
+    stereo_pos = get_horizons_coord(f'STEREO-{sc}', pos_time)
 
-    if sc == 'B':
-        stereo_pos = get_horizons_coord('STEREO-B', pos_time)
-
-    # transform STEREO position to Heliocentric Earth Equatorial coordinates
-    # get longitude in degrees
     stereo_heeq = [SkyCoord(pos).transform_to(HeliographicStonyhurst()) for pos in stereo_pos]
     stereo_heeq_lon = np.array([pos.lon.to(u.deg).value for pos in stereo_heeq])
 
@@ -368,10 +250,10 @@ def get_stereo_heeq_lon(pos_time, sc, return_radius=False):
     return stereo_heeq_lon
 
 def make_cme_lemniscate(edge_distance, angular_width, lon, lat,resolution=200):
+    """Lemniscate CME surface with its apex at `edge_distance` towards (lon, lat), as HEEQ (x, y, z) grids."""
 
     w_distance = edge_distance * np.tan(np.deg2rad(angular_width / 2))
 
-    # Lemniscate definition
     theta = np.linspace(0, np.pi/2, resolution)
     phi   = np.linspace(0, 2*np.pi, resolution)
     theta, phi = np.meshgrid(theta, phi)
@@ -391,7 +273,6 @@ def make_cme_lemniscate(edge_distance, angular_width, lon, lat,resolution=200):
 
     return xr, yr, zr
 
-# Rotations
 def rot_z(lon):
     lon_rad = np.deg2rad(lon)
     return np.array([
@@ -419,6 +300,7 @@ def sphere_to_cart_heeq(r, lat_rad, lon_rad):
     return x, y, z
 
 def cart_heeq_to_sphere(x,y,z):
+    """Cartesian HEEQ to (r, lat, lon), angles in radians."""
     r = np.sqrt(x**2 + y**2 + z**2)
     theta = np.arctan2(y,x)
     phi = np.arctan2(z,np.sqrt(x**2 + y**2))
@@ -479,45 +361,29 @@ def make_cme_ellipse(edge_distance, half_width_deg, lon, lat, aspect_ratio_inv=0
     return xr, yr, zr
 
 def get_earth_ecliptic(pos_time, sc):
-    """
-    Calculates the position angle of Earth in ecliptic coordinates as seen from a specified STEREO spacecraft at a given time.
-    Parameters
-    ----------
-    pos_time : datetime.datetime
-        The time at which to compute the Earth's position.
-    sc : str
-        The STEREO spacecraft identifier. Must be either 'A' (for STEREO-A) or 'B' (for STEREO-B).
-    Returns
-    -------
-    earth_pa : float
-        The position angle of Earth in degrees, as seen from the specified STEREO spacecraft.
-    Notes
-    -----
-    Requires the functions `get_body_heliographic_stonyhurst` and `get_horizons_coord` to obtain the positions of Earth and STEREO spacecraft, respectively.
-    """
+    """Position angle of Earth in degrees as seen from STEREO-`sc` at `pos_time`."""
 
-    # get Earth position at given time
     earth_pos = get_body_heliographic_stonyhurst('earth', pos_time)
+    stereo_pos = get_horizons_coord(f'STEREO-{sc}', pos_time)
 
-    # get STEREO position at given time
-    if sc == 'A': 
-        stereo_pos = get_horizons_coord('STEREO-A', pos_time)
-
-    if sc == 'B':
-        stereo_pos = get_horizons_coord('STEREO-B', pos_time)
-
-    # transform Earth position to Helioprojective coordinates as seen from STEREO
     earth_hpc = SkyCoord(earth_pos).transform_to(Helioprojective(observer=stereo_pos))
 
     earth_x = earth_hpc.Tx.to(u.deg).value*np.pi/180
     earth_y = earth_hpc.Ty.to(u.deg).value*np.pi/180
 
-    # convert to position angle
     earth_pa = np.rad2deg(np.arctan2(-np.cos(earth_y)*np.sin(earth_x), np.sin(earth_y)))
     
     return earth_pa
 
 def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat, time_str, earth_coord, make_plot=False,stereo_coords=None):
+    """
+    Correct a DONKI CME to the ecliptic by intersecting its lemniscate with the ecliptic plane.
+
+    The corrected apex longitude is the midpoint of the intersection's longitude span beyond
+    3 Rsun, the corrected half-width half that span, and the corrected distance the intersection
+    radius nearest the original longitude. Returns (distance, half-width, longitude), or
+    (None, None, None) without an intersection. `make_plot` renders the geometry with PyVista.
+    """
 
     color_ellipse = geosphere_green
     color_lemniscate = my_pink
@@ -536,22 +402,18 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
 
     AU_in_Rsun = (1 * u.AU).to(u.solRad).value
     
-    # CME parameters
     x_cme, y_cme, z_cme = make_cme_lemniscate(edge_distance, angular_width, lon, lat,100)
     lemniscate_mesh = pv.StructuredGrid(x_cme, y_cme, z_cme)
 
-    # Sun
     r_sun = 1
     Sun = pv.Sphere(radius=r_sun)
 
-    # Earth
     ex, ey, ez = [earth_coord.radius.value*AU_in_Rsun, np.deg2rad(earth_coord.lat.value), np.deg2rad(earth_coord.lon.value)]
     ecliptic_normal = ecliptic_normal_heeq(earth_coord.obstime)
     ex_cart, ey_cart, ez_cart = sphere_to_cart_heeq(ex, ey, ez)
 
     Earth = pv.Sphere(radius=1.0*r_sun,center=(ex_cart, ey_cart, ez_cart))
 
-    # STEREO-A
     if plot_stereo:
 
         stereo_x, stereo_y, stereo_z = [stereo_coords.radius.value*AU_in_Rsun, np.deg2rad(stereo_coords.lat.value), np.deg2rad(stereo_coords.lon.value)]
@@ -561,13 +423,11 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
     x = np.linspace(-1.0*AU_in_Rsun,AU_in_Rsun, 80)
     y = np.linspace(-1.0*AU_in_Rsun,AU_in_Rsun, 80)
 
-    # Ecliptic
     x_ecliptic, y_ecliptic = np.meshgrid(x, y)
     z_ecliptic = - ( ecliptic_normal[0] * x_ecliptic +  ecliptic_normal[1] * y_ecliptic) / ecliptic_normal[2]
     ecliptic = pv.StructuredGrid(x_ecliptic, y_ecliptic, z_ecliptic)
 
     try:
-        # this intersects two meshes and returns a line of points at their intersection (based on resolution of lemniscale)
         intersection, s1_split, s2_split = lemniscate_mesh.extract_surface().triangulate().intersection(ecliptic.extract_surface().triangulate(),False,False,True)
         pts_intersection = intersection.points
 
@@ -576,14 +436,9 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
         exit()
 
 
-    #computing radial distances of all these intersection points
     radial_distance_intersection,lat_intersection,lon_intersection = cart_heeq_to_sphere(pts_intersection[:,0], pts_intersection[:,1], pts_intersection[:,2])
     lat_intersection = np.rad2deg(lat_intersection)
     lon_intersection = np.rad2deg(lon_intersection)
-
-    radial_distance_cme, lat_cme,lon_cme = cart_heeq_to_sphere(x_cme, y_cme, z_cme)
-    lat_cme = np.rad2deg(lat_cme)
-    lon_cme = np.rad2deg(lon_cme)
 
     max_angle = angular_width
     apex_long = lon
@@ -591,19 +446,11 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
     if len(radial_distance_intersection)>0:
 
         min_radii = 3.0
-        pts_farenough = pts_intersection[radial_distance_intersection>min_radii]
         lon_farenough = lon_intersection[radial_distance_intersection>min_radii]
-        lat_farenough = lat_intersection[radial_distance_intersection>min_radii]
-        radial_enough = radial_distance_intersection[radial_distance_intersection>min_radii]
-       
-        # apex_lemniscate = sphere_to_cart_heeq(edge_distance, np.deg2rad(lat),np.deg2rad(lon))
 
         if lon_farenough.shape[0]>0:
 
-            ## FIRST we calculate the angular width of the intersection to ecliptic, and we take the middle point as the APEX
-            # The intersection longitudes come from arctan2, so a CME propagating near +-180
-            # so min/max would span ~360 deg. Must be unwrapped to get the correct angular width and apex longitude.
-            
+            # arctan2 longitudes wrap at +-180, so unwrap about lon before taking min/max
             delta_lon_farenough = (lon_farenough - lon + 180.0) % 360.0 - 180.0
             min_lon_intersection  = lon + np.min(delta_lon_farenough)
             max_lon_intersection  = lon + np.max(delta_lon_farenough)
@@ -616,14 +463,7 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
             radial_closest_to_mean = radial_distance_intersection[idx_closest_to_mean]
             lat_apex = lat_intersection[idx_closest_to_mean]
 
-            ## this is the new APEX of the CME  allegedly  (mid point between extremas of intersection longitude)
             x_a,y_a,z_a = sphere_to_cart_heeq(radial_closest_to_mean,np.deg2rad(lat_apex),np.deg2rad(apex_long))
-            apex_pts2 = np.array([x_a,y_a,z_a])
-
-            ### HAVE TO CHOOSE HERE EITHER ANGLE OF THE INTERSECTION WITH ECLIPTIC OR WE TAKE THE ANGLE AT THE LARGEST PART OF THE INTERSECTION LIKE JURGEN DID IN HIS PAPER 
-            distances_to_mid_line = np.cross(pts_intersection, apex_pts2)
-            distances = np.linalg.norm(distances_to_mid_line, axis=1) / np.linalg.norm(apex_pts2)
-            idx_max_distance = np.argmax(distances)
 
             new_apex2 = pv.Sphere(radius=0.6*r_sun,center=(x_a,y_a,z_a))
             x1,y1,_ =sphere_to_cart_heeq(radial_closest_to_mean,np.deg2rad(lat_apex),np.deg2rad(min_lon_intersection))
@@ -633,9 +473,9 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
                 start=(0.0,0.0,0.0), 
                 direction=(x1,y1,z1) , 
                 scale=21.5,
-                tip_length=0.001,    # Proportion of arrow that is the head
-                tip_radius=0.001,   # Radius of the arrow head
-                shaft_radius=0.01  # Radius of the arrow shaft
+                tip_length=0.001,
+                tip_radius=0.001,
+                shaft_radius=0.01
             )
 
             x2,y2,_ =sphere_to_cart_heeq(radial_closest_to_mean,np.deg2rad(lat_apex),np.deg2rad(max_lon_intersection))
@@ -650,7 +490,7 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
                 shaft_radius=0.01 
             )
 
-            x_ell, y_ell, z_ell = make_cme_ellipse(radial_closest_to_mean, max_angle, apex_long, earth_coord.lat.value, resolution=50)#
+            x_ell, y_ell, z_ell = make_cme_ellipse(radial_closest_to_mean, max_angle, apex_long, earth_coord.lat.value, resolution=50)
             ellipse = pv.StructuredGrid( x_ell, y_ell, z_ell)
 
             try:
@@ -660,11 +500,10 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
 
 
         if make_plot:
-            ## We compute the first view point as 90. degrees from propagation direction and ON the ecliptic
+            # first camera: 90 deg from the propagation direction, on the ecliptic
             first_angle = lon+90.0
 
             numerator = -(ecliptic_normal[0] * np.cos(np.deg2rad(earth_coord.lon.value)) + ecliptic_normal[1] * np.sin(np.deg2rad(earth_coord.lon.value)))
-            # Compute the latitude
             latitude_rad = np.arctan2(numerator, ecliptic_normal[2])
 
             first_x,first_y,_ = sphere_to_cart_heeq(70.0, latitude_rad, np.deg2rad(first_angle))
@@ -675,7 +514,6 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
 
             third_x,third_y,third_z = sphere_to_cart_heeq(120.0, np.deg2rad(90.0), np.deg2rad(earth_coord.lon.value))
 
-            # ex_cart, ey_cart, ez_cart
             camera_positions = [ [(first_x,first_y,first_z),(13.0,0.0,0.0),(0.0,0.0,1.0)], 
                                 [(second_x,second_y,second_z),(0.0,0.0,0.0),(0.0,0.0,1.0)], 
                                 [(third_x,third_y,third_z),(0.0,0.0,0.0),(-1.0,0.0,0.0)]]
@@ -693,7 +531,6 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
                         label = pv.Label(str(i*10.0)+" Rs", position=tip,size=18)
                         plotter.add_actor(label)
 
-                ## plotting the axis of propagation of DONKI CME 
                 x_axis_propag, y_axis_propag, z_axis_propag = sphere_to_cart_heeq(edge_distance, np.deg2rad(lat), np.deg2rad(lon))
 
                 arrow_cme_propagation = pv.Arrow(
@@ -790,11 +627,10 @@ def calculate_corrected_initial_distance(edge_distance, angular_width, lon, lat,
             given_file_name = 'img'+time_str+'-lon: '+str(lon)+'('+format(float(apex_long),".1f")+')'+'-lat:'+str(lat)+'-width:'+str(angular_width)+'('+format(float(max_angle*2.0),".1f")+').pdf'
 
             if given_file_name == chosen_file:
-                plotter.save_graphic('../paper_plots/img'+time_str+'-lon: '+str(lon)+'('+format(float(apex_long),".1f")+')'+'-lat:'+str(lat)+'-width:'+str(angular_width)+'('+format(float(max_angle*2.0),".1f")+').pdf',raster=False)    # plotter.show()
+                plotter.save_graphic('../paper_plots/img'+time_str+'-lon: '+str(lon)+'('+format(float(apex_long),".1f")+')'+'-lat:'+str(lat)+'-width:'+str(angular_width)+'('+format(float(max_angle*2.0),".1f")+').pdf',raster=False)
 
-            plotter.save_graphic('images/'+given_file_name,raster=False)    # plotter.show()
+            plotter.save_graphic('images/'+given_file_name,raster=False)
             plotter.close()
-            #plotter.show()
 
     if len(radial_distance_intersection)>0 and lon_farenough.shape[0]>0:
         return radial_closest_to_mean, max_angle, apex_long
@@ -812,7 +648,6 @@ def project_to_hi1a_frame(xyz_rsun, sta_coord, earth_coord):
     pts = SkyCoord(np.rad2deg(lon) * u.deg, np.rad2deg(lat) * u.deg, r * u.solRad,
                    frame=HeliographicStonyhurst(obstime=sta_coord.obstime))
 
-    # transform to Helioprojective coordinates as seen from STEREO-A
     hpc = pts.transform_to(Helioprojective(observer=sta_coord, obstime=sta_coord.obstime))
     tx = hpc.Tx.to_value(u.deg)
     ty = hpc.Ty.to_value(u.deg)
@@ -827,10 +662,9 @@ def project_to_hi1a_frame(xyz_rsun, sta_coord, earth_coord):
 
 def _in_hi1a_fov_3d(xyz_rsun, sta_coord, earth_coord, margin_deg=0.0):
     """
-    Whether the CME body described by the 3D HEEQ points `xyz_rsun` reaches HI-1A's FOV.
+    Mask of the HEEQ points `xyz_rsun` that fall inside HI-1A's FOV, as (mask, u, v).
 
-    Returns (mask, u, v) where mask flags the individual points inside the FOV. A CME can
-    also be large enough to engulf the FOV without any surface point landing inside it.
+    A CME can engulf the FOV with no surface point inside it; `hi1a_fov_reached` covers that.
     """
     u_ax, v_ax = project_to_hi1a_frame(xyz_rsun, sta_coord, earth_coord)
 
@@ -861,16 +695,11 @@ def hi1a_fov_reached(xyz_rsun, sta_coord, earth_coord, margin_deg=0.0):
 
 def hi1a_pa_elongation(xyz_rsun, sta_coord):
     """
-    Position angle and elongation of 3D HEEQ points, in degrees, as seen from STEREO-A.
+    Position angle (from solar north, counterclockwise, on (-180, 180]) and elongation of HEEQ
+    points as seen from STEREO-A, in degrees.
 
-    The position angle is measured from solar north, counterclockwise on the sky, and comes back
-    on (-180, 180]; HI-1A's field sits near +90 deg. Elongation is the angular distance from Sun
-    centre.
-
-    `project_to_hi1a_frame` is not a route to a position angle. Its (u, v) is a planar rotation
-    of the helioprojective plane, an approximation over HI-1's ~20 deg field, and the pair are
-    Cartesian offsets rather than a polar angle, so a CME at the same v but a different
-    elongation would share a position angle it does not have.
+    Not derivable from `project_to_hi1a_frame`, whose (u, v) is a planar approximation in
+    Cartesian offsets, not a polar angle.
     """
     r, lat, lon = cart_heeq_to_sphere(xyz_rsun[0].ravel(), xyz_rsun[1].ravel(), xyz_rsun[2].ravel())
 
@@ -892,9 +721,8 @@ def circular_extent(angles_deg):
     """
     Smallest arc containing `angles_deg`, as (start, width) in degrees with width in [0, 360).
 
-    Position angles live on a circle, so the extent is the complement of the largest gap between
-    neighbouring angles rather than max - min, which would report nearly 360 deg for any set
-    straddling the +-180 deg branch cut.
+    The complement of the largest gap between neighbours, since max - min is ~360 deg for any set
+    straddling the +-180 branch cut.
     """
     angles = np.sort(np.mod(np.asarray(angles_deg, dtype=float).ravel(), 360.0))
 
@@ -914,9 +742,7 @@ def circular_extent(angles_deg):
 
 
 def circular_overlap(extent_a, extent_b):
-    """
-    Length of the overlap, in degrees, of two arcs given as (start, width).
-    """
+    """Overlap in degrees of two arcs given as (start, width)."""
     start_a, width_a = extent_a
     start_b, width_b = extent_b
 
@@ -941,21 +767,12 @@ class HI1AFront(NamedTuple):
 
 def leading_edge_profile(position_angle, elongation, pa_bin_deg=PA_BIN_DEG):
     """
-    Largest elongation the body reaches in each position angle bin, in degrees.
+    Largest elongation per position angle bin, as a float32 array indexed by
+    floor(PA mod 360 / pa_bin_deg), NaN where the body has no points.
 
-    Returns a float32 array of 360 / `pa_bin_deg` entries indexed by
-    floor(PA mod 360 / pa_bin_deg), NaN in the bins the body does not cover.
-
-    The largest elongation is the leading edge. The ElEvo ellipsoid is a closed surface, so a
-    bin holds points from both its near and its far side, and the maximum traces the outer
-    boundary of the projected outline whichever side it came from; that outline is the front
-    STRUDL annotates, where the full elongation span of the bin would mix front with rear.
-
-    `position_angle` and `elongation` are expected to be restricted to the points inside the
-    field, so the profile reports the front that is actually visible. That bounds it by the
-    field rather than by HI1A_ELON_MAX: the field is a square in the (u, v) frame of
-    `project_to_hi1a_frame`, so its corners sit at hypot(HI1A_ELON_MAX, HI1A_FOV_HALFWIDTH),
-    about 26.2 deg, and a front crossing a corner legitimately reads past the 24.1 deg edge.
+    The maximum traces the outer edge of the projected outline, which is the front STRUDL
+    annotates. Pass only in-field points; a front crossing a field corner can legitimately read
+    up to ~26.2 deg, past HI1A_ELON_MAX.
     """
     n_bins = int(round(360.0 / pa_bin_deg))
 
@@ -976,24 +793,12 @@ def leading_edge_profile(position_angle, elongation, pa_bin_deg=PA_BIN_DEG):
 
 def leading_edge_separation(profile_a, profile_b):
     """
-    How far apart two CME fronts sit in elongation, in degrees, over the position angles both
-    cover: the median of |elon_LE_A(PA) - elon_LE_B(PA)| over the bins where both profiles
-    exist.
+    Median |elon_A - elon_B| over the PA bins both leading-edge profiles cover, in degrees.
 
-    Returns (separation, n_shared_bins, elon_a, elon_b), the separation NaN when no bin is
-    shared. `elon_a` and `elon_b` are each CME's own median front elongation over those bins,
-    so a pair that separates by little because both fronts have saturated at the outer edge of
-    the field can be told from one whose fronts genuinely coincide.
-
-    The reduction is the median, not the minimum. Two fronts that cross do so at some position
-    angle, and with a smooth front the bin at the crossing drives the minimum to nearly zero,
-    so a minimum would call almost every crossing pair inseparable and has no dynamic range:
-    the same single-instant failure that cme overlap already rejects the peak coefficient for.
-    The median asks instead whether the fronts stay more than one annotation width apart over
-    most of the shared arc, which is what decides whether STRUDL merges them into one mask.
-
-    Sharing a bin is a finer test than intersecting the two `circular_extent` arcs, because it
-    cannot count a position angle that falls inside one CME's enclosing arc but not its body.
+    Returns (separation, n_shared_bins, elon_a, elon_b), with each CME's own median front
+    elongation over those bins so saturated fronts at the field edge can be told apart; NaN when
+    no bin is shared. The median, not the minimum, since crossing fronts drive the minimum to ~0
+    and it then says nothing about whether STRUDL would merge them.
     """
     profile_a = np.asarray(profile_a, dtype=np.float64)
     profile_b = np.asarray(profile_b, dtype=np.float64)
@@ -1013,19 +818,11 @@ def leading_edge_separation(profile_a, profile_b):
 def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, f=0.7, margin_deg=0.0,
                    resolution=40, pa_bin_deg=PA_BIN_DEG):
     """
-    What the CME shows HI-1A, as an `HI1AFront`: the position angle extent it covers inside the
-    field, as (start, width) in degrees, and its leading edge in each position angle bin.
+    The in-field part of the CME as seen by HI-1A, as an `HI1AFront`.
 
-    Only the part of the body that is actually in the field counts, so both are taken over the
-    sampled surface points that pass `_in_hi1a_fov_3d`. The leading edge is therefore the front
-    that is visible, bounded by the field: a front already past the outer edge is not in the
-    image, and the criterion it feeds asks whether STRUDL could merge two fronts in the image.
-    Returns an all-NaN profile, and (None, 0.0) for the extent, when the CME has nothing inside
-    the field.
-
-    A CME wide enough to engulf the field is the exception: every sampled surface point can lie
-    outside the box while the projected body still covers it, which is the case `hi1a_fov_reached`
-    catches with its convex hull test. The extent then spans the field's own corners.
+    PA extent and leading edge are taken over the surface points inside the FOV. A CME engulfing
+    the field gets the field's own PA extent; one with nothing in the field gets (None, 0.0) and
+    an all-NaN profile.
     """
     xyz = np.array(make_cme_ellipse(apex_distance, cme["halfAngle"], cme["longitude"],
                                     cme["latitude"], aspect_ratio_inv=f, resolution=resolution))
@@ -1042,11 +839,8 @@ def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, f=0.7, margin_deg
                                               pa_bin_deg=pa_bin_deg))
 
     if hi1a_fov_reached(xyz, sta_coord, earth_coord, margin_deg=margin_deg):
-        # the body covers the whole field, so it reaches every elongation in it and its front is
-        # past the outer edge at every position angle. HI1A_ELON_MAX stands for that edge, and
-        # filling the arc with it rather than leaving it NaN is what keeps these pairs in the
-        # comparison: two CMEs that both engulf the field then separate by zero, neither front
-        # being in the image to tell apart
+        # the front is past the outer edge at every PA; filling with HI1A_ELON_MAX rather than
+        # NaN keeps such pairs in the comparison, where two engulfing CMEs separate by zero
         start, width = hi1a_fov_pa_extent(sta_coord, earth_coord)
         profile = np.full(n_bins, np.nan, dtype=np.float32)
         first_bin = int(np.mod(start, 360.0) / pa_bin_deg)
@@ -1058,13 +852,7 @@ def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, f=0.7, margin_deg
 
 
 def hi1a_fov_pa_extent(sta_coord, earth_coord):
-    """
-    Position angle extent of HI-1A's own field of view, as (start, width) in degrees.
-
-    Used as the extent of a CME that covers the whole field. The corners are defined in the
-    (u, v) frame of `project_to_hi1a_frame`, so they are rotated back into helioprojective
-    coordinates before their position angles are taken.
-    """
+    """PA extent of HI-1A's FOV as (start, width) in degrees, from its corners rotated out of the (u, v) frame."""
     earth_hpc = SkyCoord(earth_coord).transform_to(
         Helioprojective(observer=sta_coord, obstime=sta_coord.obstime))
     psi = np.arctan2(earth_hpc.Ty.to_value(u.deg), earth_hpc.Tx.to_value(u.deg))
@@ -1084,7 +872,10 @@ def hi1a_fov_pa_extent(sta_coord, earth_coord):
 
 def cme_trajectory_extrapolate(cme, min_extrapolate_rsun=MIN_EXTRAPOLATE_RSUN):
     """
-    Returns the start time and radius of the CME assuming propagation at constant speed.
+    Back-extrapolate the CME at constant speed to its DONKI start time, as (time, radius in Rsun).
+
+    Falls back to (time21_5, 21.5) without a usable start time, and stops at
+    `min_extrapolate_rsun` if the start would lie below it.
     """
     t21_5 = Time(cme["time21_5"].replace("Z", ""))
     speed = cme["speed"]
@@ -1100,7 +891,6 @@ def cme_trajectory_extrapolate(cme, min_extrapolate_rsun=MIN_EXTRAPOLATE_RSUN):
 
     r_start = 21.5 - speed * (t21_5 - t_start).to_value(u.s) / RSUN_KM
 
-    # is r_start is below minimum allowed radius, return the time at which the CME would have been at that radius instead
     if r_start < min_extrapolate_rsun:
         return t21_5 - ((21.5 - min_extrapolate_rsun) * RSUN_KM / speed) * u.s, min_extrapolate_rsun
 
@@ -1111,8 +901,8 @@ def hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
                         max_age_days=3.0, f=0.7, margin_deg=0.0, resolution=40,
                         speed_offset=0.0, extrapol=None):
     """
-    First time in `time_grid` within [extrapol_time, time21_5 + max_age_days] at which the 3D
-    ElEvo ellipsoid reaches HI-1A's FOV.
+    First (time, apex distance) in `time_grid` up to time21_5 + `max_age_days` at which the ELEvo
+    ellipsoid reaches HI-1A's FOV, or (None, None).
     """
     if any(cme.get(k) is None for k in ("time21_5", "longitude", "latitude", "halfAngle", "speed")):
         return None, None
@@ -1130,13 +920,11 @@ def hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
     if not np.any(mask):
         return None, None
 
-    # propagate CME outwards for max_age_days and check if any of the resulting ellipsoids reach HI-1A's FOV
     for t, sta, earth in zip(time_grid[mask], sta_coords_grid[mask], earth_coords_grid[mask]):
         R = r_extrapol + speed * (t - t_extrapol).to_value(u.s) / RSUN_KM
         if R <= 1.0:
             continue
 
-        # make 3D ellipse
         xyz = make_cme_ellipse(R, cme["halfAngle"], cme["longitude"], cme["latitude"],
                                aspect_ratio_inv=f, resolution=resolution)
         if hi1a_fov_reached(np.array(xyz), sta, earth, margin_deg=margin_deg):
@@ -1149,8 +937,12 @@ def hi1a_fov_entry_window(cme, time_grid, sta_coords_grid, earth_coords_grid,
                           max_age_days=3.0, window_max_age_days=5.0,
                           speed_delta=SPEED_DELTA_KMS, f=0.7, margin_deg=0.0, resolution=40):
     """
-    HI-1A entry time of CME at given speed, plus the earliest and latest entry time a
-    +-speed_delta/2 km/s spread on that speed allows.
+    HI-1A entry at the nominal speed and at +-speed_delta/2, as
+    (entry_time, entry_distance, early_time, late_time).
+
+    The fast variant is scanned to `max_age_days`, the nominal and slow ones to
+    `window_max_age_days`. All None if the fast or nominal variant never enters; `late_time` is
+    None if only the slow one does not.
     """
     if any(cme.get(k) is None for k in ("time21_5", "longitude", "latitude", "halfAngle", "speed")):
         return None, None, None, None
@@ -1164,60 +956,37 @@ def hi1a_fov_entry_window(cme, time_grid, sta_coords_grid, earth_coords_grid,
                                    resolution=resolution, speed_offset=speed_offset,
                                    extrapol=extrapol)
 
-    # check when CME arrives with fastest speed
     early_time, _ = entry_at(half, max_age_days)
     if early_time is None:
         return None, None, None, None
 
-    # the nominal and slow variants get the longer horizon
-
-    # check when CME arrives with nominal speed
     entry_time, entry_distance = entry_at(0.0, window_max_age_days)
     if entry_time is None:
         return None, None, None, None
 
-    # check when CME arrives with slowest speed
     late_time, _ = entry_at(-half, window_max_age_days)
 
-    # for early_time return the earliest of the three, for late_time return the latest of the three
     early_time = min(early_time, entry_time)
     if late_time is not None:
         late_time = max(late_time, entry_time)
 
-    # entry_time is the nominal speed arrival time used to compute delta for matching, entry_distance is the distance at that time
-    # early_time is the earliest arrival time, and late_time is the latest arrival time
     return entry_time, entry_distance, early_time, late_time
 
 
 def hi1a_fov_exit_time(cme, time_grid, sta_coords_grid, entry_time, transit_cap_hours,
                        margin_deg=0.0, extrapol=None):
     """
-    Last time in `time_grid` at which the CME's leading edge is still inside HI-1A's FOV.
+    Last (time, apex distance) in `time_grid` at which the CME apex is still inside HI-1A's FOV.
 
-    The scan starts at `entry_time` -- the nominal-speed entry from `hi1a_fov_entry_time` -- and
-    follows the same trajectory, so entry and exit describe one consistent transit. The transit
-    ends once the elongation of the apex, its angular distance from Sun centre as seen from
-    STEREO-A, passes HI1A_ELON_MAX.
+    Scans the nominal trajectory from `entry_time` until the apex elongation passes
+    HI1A_ELON_MAX. The apex is used, although entry uses the whole ellipsoid, because a wide
+    CME's flank keeps projecting into the FOV long after its front has passed; it also matches
+    the leading-edge HELCATS tracks behind `transit_cap_hours`. Elongation comes from the 3D
+    geometry, since the u component of `project_to_hi1a_frame` misses out-of-ecliptic offsets.
 
-    The apex ends the transit although entry is decided by the whole ellipsoid. An ElEvo
-    ellipsoid scales with its apex distance -- its lateral half-extent is roughly 0.39 R -- so
-    its angular footprint grows without bound and some part of a wide CME keeps projecting into
-    the FOV long after its front has swept through. Taking the apex also matches the way
-    `hi1a_transit_time_cap` is measured, since the HELCATS tracks follow a CME's leading edge
-    out to the same elongation.
-
-    Elongation is the angle at the spacecraft between Sun centre and the apex, computed from the
-    3D geometry. The ecliptic-aligned component of `project_to_hi1a_frame` is not a substitute:
-    for a CME far out of the ecliptic most of the angular offset falls in the perpendicular
-    component, so that component alone never reaches the outer edge of the field.
-
-    The scan stops at `entry_time + transit_cap_hours`, and a CME whose apex has not passed the
-    outer edge by then exits at the cap. That bound is what makes the exit usable at all: the
-    apex of a CME heading nearly along the Sun-spacecraft line projects close to the Sun however
-    far it travels, so its elongation never reaches the outer edge.
-
-    A CME whose flank brings it into view when its apex is already beyond the outer edge has no
-    leading-edge transit, and exits at `entry_time`.
+    The scan stops at `entry_time + transit_cap_hours`, which bounds CMEs heading along the
+    Sun-spacecraft line whose apex never leaves the field. A CME that entered by its flank with
+    the apex already outside exits at `entry_time`.
     """
     if entry_time is None:
         return None, None
@@ -1268,21 +1037,12 @@ def hi1a_fov_exit_time(cme, time_grid, sta_coords_grid, entry_time, transit_cap_
 def read_helcats_transit_times(helcats_catalogue_path, helcats_profile_dir, sc='A',
                                elon_max=HI1A_ELON_MAX):
     """
-    Transit time through HI-1, in hours, for every usable HELCATS WP3 time-elongation track.
+    HI-1 transit time in hours for each HELCATS WP3 track, added as 'transitHours'.
 
-    Returns a DataFrame with one row per catalogue CME, carrying the HELCATS 'ID', 'SC',
-    'Date [UTC]', the FPF phi 'FP Phi [deg]' and the measured 'transitHours'.
-
-    A track's transit runs from its first sample to the linearly interpolated time it crosses
-    `elon_max`. The first sample is used as the entry time rather than a crossing of
-    HI1A_ELON_MIN because the HELCATS tracks do not start at the inner edge of the FOV: their
-    first elongation is 4.49 deg at the median and only 4.6 % of them start at or below
-    HI1A_ELON_MIN, so a literal entry crossing exists for almost none of them. The measured
-    transit is therefore slightly shorter than the true one.
-
-    'transitHours' is NaN for a track that never reaches `elon_max`, which is 24 % of the
-    STEREO-A tracks: tracking stopped before the crossing, usually because the CME faded. Those
-    are not transits that ended, so they cannot be included.
+    The transit runs from the first sample to the interpolated crossing of `elon_max`. The first
+    sample stands in for entry because only 4.6 % of tracks start at or below HI1A_ELON_MIN, so
+    the transit is slightly underestimated. NaN for the 24 % of tracks that stop before
+    `elon_max`: tracking ended, not the transit.
     """
     with open(helcats_catalogue_path) as catalogue_file:
         catalogue = json.load(catalogue_file)
@@ -1294,8 +1054,7 @@ def read_helcats_transit_times(helcats_catalogue_path, helcats_profile_dir, sc='
 
     pa_fit = pd.to_numeric(helcats_df['PA-fit [deg]'], errors='coerce')
 
-    # one CME can have a profile at more than one position angle; the fitted one is the one the
-    # catalogue's own phi and speed belong to
+    # a CME can have profiles at several PAs; the fitted one matches the catalogue's phi and speed
     profiles_by_id = {}
     for file_name in sorted(os.listdir(helcats_profile_dir)):
         profiles_by_id.setdefault(file_name.split('_PA')[0], []).append(file_name)
@@ -1351,27 +1110,14 @@ def read_helcats_transit_times(helcats_catalogue_path, helcats_profile_dir, sc='
 
 def hi1a_transit_time_cap(helcats_catalogue_path, helcats_profile_dir, sc='A', percentile=95.0):
     """
-    Longest HI-1 transit time to allow a CME, in hours, from the HELCATS WP3 tracks.
+    The `percentile`-th percentile of HELCATS WP3 HI-1 transit times, in hours.
 
-    The geometric FOV scan on its own cannot say when a CME leaves HI-1. A CME propagating
-    nearly along the Sun-spacecraft line has an apex that never crosses the outer edge of the
-    FOV, so it stays inside it for as long as the scan runs; 110 of the 741 HI-1-visible DONKI
-    CMEs of the analysis period have phi > 140 deg. This returns the `percentile`-th percentile
-    of the transit times that were actually tracked by hand in HELCATS, which bounds those cases
-    with a measurement instead of a guess.
+    Bounds the exit of CMEs whose apex never leaves the FOV (110 of the 741 visible DONKI CMEs
+    have phi > 140 deg) with a measurement. Over the full STEREO-A catalogue: 47.7 h at the 95th
+    percentile (bootstrap 95 % CI 46.3-49.3 h) from 1309 usable tracks, median 28.8 h.
 
-    Measured over the full STEREO-A catalogue: 47.7 h at the 95th percentile (bootstrap 95 %
-    confidence interval 46.3-49.3 h) from 1309 usable tracks of 1732 CMEs, with a median transit
-    of 28.8 h.
-
-    One global value is used rather than one per phi bin. Binned by 10 deg of FPF phi over the
-    full STEREO-A catalogue, the 95th percentile only varies between 40 and 46 h across every
-    populated bin, so the phi dependence is within the noise, and the bins where a cap actually
-    decides anything cannot be populated: HELCATS has 18 STEREO-A CMEs above phi 140 deg, one of
-    them with a usable transit, and 2 below 10 deg with none, because a CME heading along the
-    Sun-spacecraft line is not trackable in HI in the first place. Restricting the percentile to
-    the analysis period is not an option either -- 163 STEREO-A CMEs fall in it, which leaves
-    0-17 usable transits per bin and four bins empty.
+    One global value, because per-phi-bin 95th percentiles only range 40-46 h, and the bins where
+    the cap matters (phi > 140 or < 10 deg) hold one usable HELCATS transit between them.
     """
     helcats_df = read_helcats_transit_times(helcats_catalogue_path, helcats_profile_dir, sc=sc)
 
@@ -1384,27 +1130,9 @@ def hi1a_transit_time_cap(helcats_catalogue_path, helcats_profile_dir, sc='A', p
     return float(np.percentile(transits, percentile))
 
 
-def convert_strudl_output_start_time_only(path_to_strudl_dict=None, sc='A', strudl_dict=None):
-    """
-    Converts the output from a STRUDL dictionary file into a track dictionary, optionally using a provided
-    position angle (PA) array or calculating the Earth's position angle for each CME.
-    Parameters
-    ----------
-    path_to_strudl_dict : str
-        Path to the .npy file containing the STRUDL dictionary with CME data.
-    sc : str, default='A'
-        Spacecraft identifier to use when calculating Earth's position angle.
-    strudl_dict : dict, optional
-        An already-loaded STRUDL dictionary, used in place of reading `path_to_strudl_dict`.
+def convert_strudl_output_start_time_only(sc='A', strudl_dict=None):
+    """First HI frame time of each STRUDL track, as a DataFrame of track_key, track_no, first_hi_time, sc."""
 
-    Outputs
-    -------
-    Saves a numpy file with the start times of each CME in the STRUDL dictionary.
-    """
-
-    # loop over every CME in STRUDL dictionary and cut along desired position angle
-    if strudl_dict is None:
-        strudl_dict = np.load(path_to_strudl_dict, allow_pickle=True).item()
     strudl_times = [[key, 'strudl', strudl_dict[key]['times'][0], sc] for key in strudl_dict.keys()]
     track_df = pd.DataFrame(strudl_times, columns=['track_key', 'track_no', 'first_hi_time', 'sc'])
 
@@ -1479,9 +1207,7 @@ def fit_fpf_track(track_times, track_elongations, observer_distance_au, min_poin
 
 
 def add_fpf_fits(df_pred, strudl_track_dictionary, sta_radii_au, identifier_predicted='track_key'):
-    """
-    Fits every STRUDL track in `strudl_track_dictionary` and writes the results onto `df_pred`.
-    """
+    """Add Fixed-Phi fit columns ('fpf_*') to `df_pred` for every STRUDL track it lists."""
 
     fits = []
     for track_key in df_pred[identifier_predicted]:
@@ -1512,67 +1238,29 @@ def add_fpf_fits(df_pred, strudl_track_dictionary, sta_radii_au, identifier_pred
 
 def match_cmes(predicted_cmes, ground_truth_cmes, match_key_ground_truth='associatedCMEstartTime', match_key_predicted='predicted_launch_time', identifier_ground_truth='associatedCMEID', identifier_predicted='track_key', threshold=60*12, window_bounds_ground_truth=None, pad_minutes=0.0):
     """
-    Matches predicted CMEs to ground truth CMEs based on temporal proximity.
-    This function constructs a cost matrix using the absolute time difference between predicted and ground truth CME times (depending on chosen criterion).
-    It then uses the Hungarian algorithm (linear sum assignment) to find the optimal one-to-one matching between predicted and ground truth CMEs,
-    subject to a maximum allowed time difference (threshold). Only matches within the threshold are considered valid.
-    Parameters
-    ----------
-    predicted_cmes : pandas.DataFrame
-        DataFrame containing predicted CME events. Must include columns specified by `identifier_predicted` and `match_key_predicted`.
-    ground_truth_cmes : pandas.DataFrame
-        DataFrame containing ground truth CME events. Must include columns specified by `identifier_ground_truth` and `match_key_ground_truth`.
-    match_key_ground_truth : str, optional
-        Column name in `ground_truth_cmes` for the CME start time (default: 'associatedCMEstartTime').
-    match_key_predicted : str, optional
-        Column name in `predicted_cmes` for the predicted CME launch time (default: 'predicted_launch_time').
-    identifier_ground_truth : str, optional
-        Column name in `ground_truth_cmes` for unique CME identifiers (default: 'associatedCMEID').
-    identifier_predicted : str, optional
-        Column name in `predicted_cmes` for unique CME identifiers (default: 'track_key').
-    threshold : int, optional
-        Maximum allowed time difference (in minutes) between predicted and ground truth CME start times for a valid match (default: 60*12).
-        This is the admissibility rule only while `window_bounds_ground_truth` is None; with a
-        window it plays no part, and `pad_minutes` is the tolerance instead. The two are
-        alternatives rather than one overriding the other, so pass whichever applies.
-    window_bounds_ground_truth : (str, str), optional
-        Names of two columns in `ground_truth_cmes` holding the earliest and latest plausible
-        time for `match_key_ground_truth`. Given them, a pairing is admissible when the
-        predicted time falls inside that per-event window widened by `pad_minutes` on each
-        side, rather than simply within `threshold` of the ground truth time. The cost stays
-        the distance to `match_key_ground_truth`, so the assignment still prefers the closest
-        pairing and `time_diff_min` means the same thing under every criterion.
-    pad_minutes : float, optional
-        Tolerance added on each side of that window, for the uncertainties the window itself
-        does not account for (default: 0.0).
+    One-to-one matching of predicted to ground-truth CMEs by time (Hungarian algorithm).
+
+    The cost is |predicted - ground truth| in minutes. A pairing is admissible within
+    `threshold` minutes, or, when `window_bounds_ground_truth` names an (early, late) column pair,
+    inside that per-event window widened by `pad_minutes` on each side. Pairings with a missing
+    time are never admissible.
+
     Returns
     -------
-    matches : dict
-        Dictionary mapping each matched predicted CME identifier to a dictionary with match details, including ground truth match, times, and time difference.
-    matched_pred : set
-        Set of predicted CME identifiers that were successfully matched.
-    matched_gt : set
-        Set of ground truth CME identifiers that were successfully matched.
-    Notes
-    -----
-    - Only one-to-one matches are returned.
-    - Matches with time differences greater than `threshold` or with missing times are ignored.
-
+    tuple
+        (matches, matched_pred, matched_gt). `matches` maps each matched predicted id to its
+        `gt_match`, `pred_time`, `gt_time`, `time_diff_min` and `gt_window_min`.
     """
 
-    # Extract only the needed columns as numpy arrays
     pred_ids   = predicted_cmes[identifier_predicted].to_numpy()
     pred_times = predicted_cmes[match_key_predicted].values
     gt_ids     = ground_truth_cmes[identifier_ground_truth].to_numpy()
     gt_times   = ground_truth_cmes[match_key_ground_truth].values
 
-    # Convert to datetime64[ns] if not already
     if not np.issubdtype(pred_times.dtype, np.datetime64):
         pred_times = pd.to_datetime(pred_times)
     if not np.issubdtype(gt_times.dtype, np.datetime64):
         gt_times   = pd.to_datetime(gt_times)
-
-    # Build cost matrix: absolute time diffs in minutes
 
     diffs = np.abs(pred_times[:, None] - gt_times[None, :])
     cost_matrix = diffs.astype('timedelta64[m]').astype(float)
@@ -1591,21 +1279,17 @@ def match_cmes(predicted_cmes, ground_truth_cmes, match_key_ground_truth='associ
         late = np.asarray(pd.to_datetime(ground_truth_cmes[late_column].values))
         pad = pd.Timedelta(minutes=pad_minutes).to_timedelta64()
 
-        # outside the window the plausible speeds allow, rather than simply far from the
-        # nominal time: the window covers what the speed uncertainty accounts for, the padding
-        # what it does not -- the image cadence behind DONKI's own start time, and how long a
-        # front takes to grow bright enough for STRUDL to pick it up
+        # the window covers the speed uncertainty; the pad covers DONKI's image cadence and the
+        # time a front needs to grow bright enough for STRUDL
         outside = ((pred_times[:, None] < early[None, :] - pad) |
                    (pred_times[:, None] > late[None, :] + pad))
         missing_time = missing_time | pd.isna(early)[None, :] | pd.isna(late)[None, :]
         window_minutes = (late - early) / np.timedelta64(1, 'm')
 
-    # Apply threshold (minutes); set large cost where invalid
     cost_matrix[np.logical_or.reduce([missing_time,
                                       outside,
                                       np.isnan(cost_matrix)])] = 1e10
 
-    # ---- Solve assignment ----
     row_ind, col_ind = linear_sum_assignment(cost_matrix)
 
     matches, matched_pred, matched_gt = {}, set(), set()
@@ -1625,83 +1309,18 @@ def match_cmes(predicted_cmes, ground_truth_cmes, match_key_ground_truth='associ
     return matches, matched_pred, matched_gt
 
 
-def summarise_match_criteria(df_analyses, criteria):
+def get_matching_cmes(df_pred, df_analyses, window_pad_minutes=40.0,
+                      threshold_fpf=60*3, threshold_original=60*6,
+                      criterion_column='couldBeInHI1AFov'):
     """
-    Prints how the match sets produced by each of `criteria` compare.
+    Match STRUDL tracks to the HI-1A-visible DONKI CMEs under three criteria and write each onto
+    `df_analyses`.
 
-    `criteria` is the list get_matching_cmes builds, so adding a criterion there shows up here
-    without further changes. Per criterion this reports how many CMEs it matched, the median of
-    its own time difference, and how many of those matches went on to arrive at Earth -- in situ
-    per DONKI's IPS link, and in the model per ELEvo's two arrival tests, reported over all the
-    matches and again over just the ones that arrived in situ; then, for each pair of
-    criteria, how many CMEs both of them matched, how many of those they assigned to the same
-    STRUDL track, and how many each matched alone. Criteria whose columns are absent -- a
-    criterion that was skipped -- are left out.
-
-    The per-criterion time differences are each measured against that criterion's own pair of
-    times, so they say how well a criterion agrees with itself, not which criterion is better.
-    What is comparable across criteria is the match counts and the agreement.
-    """
-
-    present = [criterion for criterion in criteria if criterion['id_column'] in df_analyses.columns]
-
-    if not present:
-        print("No matching criteria produced any matches.")
-        return
-
-    print("\nMatch criteria comparison")
-    print("-" * 78)
-
-    for criterion in present:
-        matched = df_analyses[df_analyses[criterion['id_column']].notna()]
-        differences = pd.to_numeric(matched[criterion['diff_column']], errors='coerce')
-        tolerance_label = (f"plausible-speed window +-{criterion['pad']:.0f} min"
-                           if criterion.get('window_gt')
-                           else f"threshold {criterion['threshold']} min")
-        print(f"  {criterion['name']:<22} {len(matched):>4} matches   "
-              f"|dt| median {differences.median():>6.0f} min   "
-              f"({tolerance_label})")
-
-        arrival_columns = ('hasEarthArrival', 'arrivalEllipsePossible',
-                           'arrivalEllipsePossibleCorrected')
-        if all(column in matched.columns for column in arrival_columns):
-            in_situ, possible_raw, possible_corrected = (
-                matched[column].fillna(False).astype(bool) for column in arrival_columns)
-            print(f"  {'':<22}      in situ {in_situ.sum()}, ELEvo arrival possible "
-                  f"{possible_raw.sum()} raw / {possible_corrected.sum()} corrected")
-
-            # restricted to the CMEs that did arrive, the same two tests read as how many real
-            # arrivals ELEvo could have forecast at all -- the rest it places off Earth
-            print(f"  {'':<22}      of those in situ, ELEvo arrival possible "
-                  f"{(in_situ & possible_raw).sum()} raw / "
-                  f"{(in_situ & possible_corrected).sum()} corrected")
-
-    for first, second in itertools.combinations(present, 2):
-        ids_first = df_analyses[first['id_column']]
-        ids_second = df_analyses[second['id_column']]
-        both = ids_first.notna() & ids_second.notna()
-        agree = (ids_first[both] == ids_second[both]).sum()
-        print(f"\n  {first['name']} vs {second['name']}:")
-        print(f"    matched by both {both.sum()}, of which they agree on the same track {agree} "
-              f"and disagree on {both.sum() - agree}")
-        print(f"    matched only by {first['name']}: {(ids_first.notna() & ids_second.isna()).sum()}, "
-              f"only by {second['name']}: {(ids_second.notna() & ids_first.isna()).sum()}")
-
-    print("-" * 78)
-
-
-def get_matching_cmes(df_pred, df_analyses, window_pad_minutes=40.0, threshold_fpf=60*3,
-                      threshold_original=60*6, criterion_column='couldBeInHI1AFov'):
-    """
-    Matches STRUDL tracks to DONKI CMEs under three criteria, reporting all of them.
-
-    1. 'HI-1A entry'
-
-    2. 'original' -- `first_hi_time` against `time21_5`, the criterion used before any of this.
-
-    3. 'FPF launch'
-
-    Criterion 3 needs df_pred to have been through add_fpf_fits; without it, only 1 and 2 run.
+    1. 'HI-1A entry': STRUDL's first frame inside the predicted entry window of the plausible
+       speeds, padded by `window_pad_minutes`. Writes 'associatedStrudlID' and friends.
+    2. 'original': first frame within `threshold_original` minutes of time21_5.
+    3. 'FPF launch': Fixed-Phi launch time within `threshold_fpf` minutes of the DONKI start time.
+       Needs `df_pred` to have been through `add_fpf_fits`.
     """
     identifier_ground_truth = 'associatedActivityID'
     identifier_predicted = 'track_key'
@@ -1751,11 +1370,6 @@ def get_matching_cmes(df_pred, df_analyses, window_pad_minutes=40.0, threshold_f
                        'strudlFpfNPoints': 'fpf_n_points', 'strudlFpfCentralPA': 'fpf_central_pa'}
 
     for criterion in criteria:
-        if criterion['match_key_pred'] not in df_pred.columns:
-            print(f"Skipping the {criterion['name']} criterion: "
-                  f"df_pred has no '{criterion['match_key_pred']}' column")
-            continue
-
         tolerance = ({'window_bounds_ground_truth': criterion['window_gt'],
                       'pad_minutes': criterion['pad']}
                      if criterion.get('window_gt')
@@ -1772,7 +1386,6 @@ def get_matching_cmes(df_pred, df_analyses, window_pad_minutes=40.0, threshold_f
         is_fpf = criterion['match_key_pred'] == 'fpf_launch_time'
         fits = df_pred.set_index(identifier_predicted) if is_fpf else None
 
-        # write information on match into df_analyses for each matched predicted CME
         for pred_id, match_info in matches.items():
             matching_row_analyses = df_analyses[identifier_ground_truth] == match_info['gt_match']
 
@@ -1796,19 +1409,171 @@ def get_matching_cmes(df_pred, df_analyses, window_pad_minutes=40.0, threshold_f
         print(f"{criterion['name']} criterion: {len(matches)} matches, {tolerance_label}")
 
         if criterion.get('window_gt'):
-            # a CME whose slowest variant had not entered by the end of the scan has no upper
-            # bound, so it cannot be matched under this criterion even though it might be in HI-1 FOV
+            # without a slow-variant entry the window has no upper bound, so the CME cannot match
             no_window = df_gt[criterion['window_gt'][1]].isna().sum()
             if no_window:
                 print(f"  {no_window} of {len(df_gt)} visible CMEs have no usable window "
                       f"(the slowest variant never entered the FOV) and were skipped here")
 
-    # summarise_match_criteria(df_analyses, criteria)
-
-    # put the times back to the format they came in
+    # back to the string format they came in
     for time_column in ('predictedFirstHI1Atime', 'predictedFirstHI1AtimeEarly',
                         'predictedFirstHI1AtimeLate', 'time21_5', 'associatedCMEstartTime'):
         df_analyses[time_column] = df_analyses[time_column].apply(
             lambda x: None if pd.isna(x) else np.datetime_as_string(x.to_numpy(), unit='m', timezone='UTC'))
 
     return df_analyses
+
+
+def hi1a_frame_times(fits_dir, day):
+    """(DATE-OBS, DATE-END) of each HI-1A science frame on `day` (YYYYMMDD), cut to whole seconds as STRUDL's times are."""
+
+    frame_times = []
+    for file_path in sorted(glob.glob(os.path.join(fits_dir, day, '*_s4h1A.fts'))):
+        header = fits.getheader(file_path)
+        frame_times.append((datetime.datetime.strptime(header['DATE-OBS'][:19], '%Y-%m-%dT%H:%M:%S'),
+                            datetime.datetime.strptime(header['DATE-END'][:19], '%Y-%m-%dT%H:%M:%S')))
+
+    return frame_times
+
+
+def get_helcats_tracks(helcats_profile_dir, fits_dir, timeframe, sc='A', elon_max=19.0):
+    """
+    HELCATS WP3 STEREO-`sc` tracks whose file date lies in `timeframe`, keyed like the STRUDL dictionary.
+
+    Ports CME_ML's generate_helcats_gt_corrected and get_helcats_tracks. Each HELCATS time snaps to
+    the HI-1 frame with the nearest DATE-OBS and takes that frame's DATE-END, so it can equal a
+    STRUDL time exactly. Of a CME's repeated tracks, the one with the median start time is kept.
+    Returns {helcats_id: {'times': [...], 'cme_front_wcs': [[pa, elon], ...]}}.
+    """
+
+    first_day, last_day = (datetime.datetime.strptime(t[:10], '%Y-%m-%d') for t in timeframe)
+
+    frames_by_day = {}
+    helcats_tracks = {}
+
+    for file_name in sorted(os.listdir(helcats_profile_dir)):
+        if not file_name.startswith(f'HCME_{sc}__'):
+            continue
+
+        file_day = datetime.datetime.strptime(file_name.split('_')[3], '%Y%m%d')
+        if not first_day <= file_day <= last_day:
+            continue
+
+        with open(os.path.join(helcats_profile_dir, file_name)) as profile_file:
+            rows = [line.split() for line in profile_file if line.strip()]
+
+        frames = []
+        for day in sorted({row[1][:10].replace('-', '') for row in rows}):
+            if day not in frames_by_day:
+                frames_by_day[day] = hi1a_frame_times(fits_dir, day)
+            frames.extend(frames_by_day[day])
+        frame_obs_times = np.array([frame[0] for frame in frames])
+
+        tracks = defaultdict(list)
+        for track_no, time_str, elon, pa, _ in rows:
+            if float(elon) > elon_max:
+                continue
+
+            helcats_time = datetime.datetime.strptime(time_str, '%Y-%m-%dT%H:%M:%S.%f')
+            time_obs, time_end = frames[np.argmin(np.abs(frame_obs_times - helcats_time))]
+            tracks[track_no].append((time_obs, time_end, float(pa), float(elon)))
+
+        if not tracks:
+            continue
+
+        for points in tracks.values():
+            points.sort(key=lambda point: point[0])
+
+        start_times = sorted(points[0][0] for points in tracks.values())
+        median_start = start_times[len(start_times) // 2]
+        chosen = next(points for points in tracks.values() if points[0][0] == median_start)
+
+        helcats_tracks[file_name[:19]] = {'times': [point[1] for point in chosen],
+                                          'cme_front_wcs': [[point[2], point[3]] for point in chosen]}
+
+    return helcats_tracks
+
+
+def match_helcats_strudl(helcats_tracks, strudl_dict, overlap_threshold=0.25, elon_threshold=4,
+                         pa_halfwidth=2):
+    """
+    One-to-one matching of STRUDL to HELCATS tracks, ported from CME_ML's match_cmes_unique.
+
+    A pair qualifies when its time ranges overlap by at least `overlap_threshold` of their joint
+    span, and when over their common frames STRUDL's elongation within `pa_halfwidth` deg of the
+    HELCATS PA differs from HELCATS by at most `elon_threshold` deg on average. Qualifying pairs
+    cost start error + end error (hours) + mean elongation error (deg), minimised by
+    linear_sum_assignment. Returns matches keyed by STRUDL ID, unmatched HELCATS and unmatched
+    STRUDL IDs.
+    """
+
+    no_match_cost = 1e10
+
+    strudl_ids = list(strudl_dict.keys())
+    helcats_ids = list(helcats_tracks.keys())
+
+    helcats_pas = {}
+    for helcats_id in helcats_ids:
+        pas = np.unique(np.array(helcats_tracks[helcats_id]['cme_front_wcs'])[:, 0])
+        if len(pas) != 1:
+            raise ValueError(f'HELCATS track {helcats_id} has several PAs: {pas}')
+        helcats_pas[helcats_id] = pas[0]
+
+    cost_matrix = np.full((len(strudl_ids), len(helcats_ids)), no_match_cost)
+    match_info = {}
+
+    for i, strudl_id in enumerate(strudl_ids):
+        strudl_times = np.array(strudl_dict[strudl_id]['times'])
+        strudl_start, strudl_end = strudl_times[0], strudl_times[-1]
+
+        for j, helcats_id in enumerate(helcats_ids):
+            helcats_times = np.array(helcats_tracks[helcats_id]['times'])
+            helcats_start, helcats_end = helcats_times[0], helcats_times[-1]
+            helcats_pa = helcats_pas[helcats_id]
+
+            overlap = max(0, (min(strudl_end, helcats_end) - max(strudl_start, helcats_start)).total_seconds())
+            total_duration = (max(strudl_end, helcats_end) - min(strudl_start, helcats_start)).total_seconds()
+            overlap_fraction = overlap / total_duration if total_duration > 0 else 0
+
+            if overlap_fraction < overlap_threshold:
+                continue
+
+            _, strudl_inds, helcats_inds = np.intersect1d(strudl_times, helcats_times, return_indices=True)
+
+            if len(strudl_inds) == 0:
+                continue
+
+            elon_diff = []
+            for si, hi in zip(strudl_inds, helcats_inds):
+                front_pa, front_elon = strudl_dict[strudl_id]['cme_front_wcs'][si]
+                at_pa = np.abs(front_pa - helcats_pa) <= pa_halfwidth
+                elon_along_pa = np.nanmean(front_elon[at_pa])
+                elon_diff.append(np.abs(elon_along_pa - helcats_tracks[helcats_id]['cme_front_wcs'][hi][1]))
+
+            mean_elon_diff = np.nanmean(elon_diff)
+
+            if np.isnan(mean_elon_diff) or mean_elon_diff > elon_threshold:
+                continue
+
+            start_err = abs((helcats_start - strudl_start).total_seconds()) / 3600
+            end_err = abs((helcats_end - strudl_end).total_seconds()) / 3600
+            total_err = start_err + end_err + mean_elon_diff
+
+            cost_matrix[i, j] = total_err
+            match_info[(i, j)] = {'helcatsID': helcats_id,
+                                  'startErrorHours': float(start_err),
+                                  'endErrorHours': float(end_err),
+                                  'elongationErrorDeg': float(mean_elon_diff),
+                                  'totalError': float(total_err)}
+
+    matches = {}
+    for r, c in zip(*linear_sum_assignment(cost_matrix)):
+        if cost_matrix[r, c] == no_match_cost:
+            continue
+        matches[strudl_ids[r]] = match_info[(r, c)]
+
+    matched_helcats = {match['helcatsID'] for match in matches.values()}
+    unmatched_helcats = [helcats_id for helcats_id in helcats_ids if helcats_id not in matched_helcats]
+    unmatched_strudl = [strudl_id for strudl_id in strudl_ids if strudl_id not in matches]
+
+    return matches, unmatched_helcats, unmatched_strudl
