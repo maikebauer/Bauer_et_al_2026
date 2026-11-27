@@ -11,7 +11,7 @@ from matplotlib.patches import Circle, Patch
 from matplotlib.lines import Line2D
 from matplotlib.colors import to_rgba, LinearSegmentedColormap, LogNorm
 from scipy.optimize import minimize
-from scipy.stats import gaussian_kde, mannwhitneyu, fisher_exact, chi2_contingency, spearmanr, wilcoxon, t as student_t, chi2 as chi2_dist
+from scipy.stats import gaussian_kde, mannwhitneyu, fisher_exact, chi2_contingency, rankdata, spearmanr, wilcoxon, t as student_t, chi2 as chi2_dist
 import statsmodels.formula.api as smf
 from statsmodels.stats.contingency_tables import StratifiedTable
 from statsmodels.stats.proportion import proportion_confint
@@ -655,8 +655,9 @@ def _detection_model(visible, separation_bins):
     -------
     dict
         Adjusted `overlap` odds ratio, interval and likelihood-ratio `p`; per-IQR odds ratios of
-        each continuous covariate; per non-sparse bin of `separation_bins`, its odds ratio
-        against the average bin; the separation likelihood-ratio `p`; and `overlap_spline`.
+        each continuous covariate with its `quartiles`; per non-sparse bin of `separation_bins`,
+        its odds ratio against the average bin; the separation likelihood-ratio `p`;
+        `overlap_spline`; and the sample size and number of model parameters.
     """
 
     edges = np.array([b['low'] for b in separation_bins] + [separation_bins[-1]['high']])
@@ -701,18 +702,22 @@ def _detection_model(visible, separation_bins):
                            'high': separation_bins[level]['high'],
                            **odds_ratio(full, contrast.to_numpy()[None, :])})
 
-    spline = smf.logit('detected ~ overlap + cr(log_speed, df=3) + cr(half_width, df=3) + '
+    # centred bases, since uncentred ones sum to the intercept and stall the fit
+    spline = smf.logit("detected ~ overlap + cr(log_speed, df=3, constraints='center') + "
+                       "cr(half_width, df=3, constraints='center') + "
                        f'abs_latitude + {_SEPARATION_TERM}', data).fit(disp=0)
 
     return {'overlap': {**odds_ratio(full, 'overlap'), 'p': likelihood_ratio_p(['overlap'])},
             'covariates': {term: {**odds_ratio(full, term, np.subtract(
                                       *np.percentile(data[term], [75, 25]))),
-                                  'p': likelihood_ratio_p([term])}
+                                  'p': likelihood_ratio_p([term]),
+                                  'quartiles': tuple(np.percentile(data[term], [25, 75]))}
                            for term, _ in _DETECTION_MODEL_COVARIATES},
             'separation': separation,
             'separation_p': likelihood_ratio_p([_SEPARATION_TERM]),
             'overlap_spline': odds_ratio(spline, 'overlap'),
             'n': int(len(data)), 'n_detected': int(data['detected'].sum()),
+            'n_parameters': int(full.df_model),
             'n_sparse_dropped': int((~kept).sum())}
 
 
@@ -980,7 +985,10 @@ def _detection_bin_edges(bin_width_deg):
             np.linspace(-90.0, 90.0, int(round(180.0 / bin_width_deg)) + 1))
 
 
-def detection_bin_width_sensitivity(populations, widths=(15.0, 20.0, 30.0, 45.0, 60.0),
+DETECTION_BIN_WIDTHS = (10.0, 15.0, 20.0, 30.0, 45.0, 60.0, 90.0)
+
+
+def detection_bin_width_sensitivity(populations, widths=DETECTION_BIN_WIDTHS,
                                     min_expected_detections=5.0, verbose=False):
     """
     Repeat `detection_homogeneity_test` across bin widths.
@@ -1209,7 +1217,7 @@ def make_strudl_fn_analysis_plot_v2(prepared, color_dict, font_params, SAVE_PLOT
                                   'p': p_value, 'bins': panel_bins}
 
     summary['bin_width_sensitivity'] = detection_bin_width_sensitivity(
-        populations, widths=tuple(sorted({15.0, 20.0, 30.0, 45.0, 60.0, float(bin_width_deg)})),
+        populations, widths=tuple(sorted({*DETECTION_BIN_WIDTHS, float(bin_width_deg)})),
         min_expected_detections=min_expected_detections)
 
     scalar_map = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
@@ -1443,6 +1451,26 @@ def _retention_with_band(spans, grid, n_bootstrap=2000, min_tracks=10, seed=0):
     return retention, low, high, n_manual, valid
 
 
+_RESIDUAL_BIN_EDGES = np.arange(4, 25, 2)
+
+
+def _residual_bin_quantiles(manual, residual):
+    """
+    Point count and 5/25/50/75/95th residual percentiles per `_RESIDUAL_BIN_EDGES` bin of manual
+    elongation, as (counts, quantiles); NaN percentiles under 20 points, where the 5th and 95th
+    are just the extremes.
+    """
+
+    counts, quantiles = [], []
+    for low_edge, high_edge in zip(_RESIDUAL_BIN_EDGES[:-1], _RESIDUAL_BIN_EDGES[1:]):
+        in_bin = (manual >= low_edge) & (manual < high_edge)
+        counts.append(int(in_bin.sum()))
+        quantiles.append(np.percentile(residual[in_bin], [5, 25, 50, 75, 95])
+                         if in_bin.sum() >= 20 else [np.nan] * 5)
+
+    return counts, np.asarray(quantiles)
+
+
 def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_params,
                                           SAVE_PLOT_PAPER_PATH):
     """
@@ -1450,16 +1478,11 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
 
     (a) Matched-point density about the 1:1 line. (b) Share of tracks STRUDL still follows at
     each elongation. (c) Residual against elongation. Conditioned on a STRUDL track existing;
-    the false-negative figure covers how often one exists.
-
-    Returns
-    -------
-    dict
-        `n_events`, `n_matched_points`, `retention` at 10, 15 and 20 deg with interval and track
-        count, `median_residual`, and `residual_quantiles` per elongation bin.
+    the false-negative figure covers how often one exists. `write_tracking_extra_results`
+    writes its numbers.
     """
 
-    manual, strudl, spans, n_events = _paired_track_profiles(paired_tracks_path)
+    manual, strudl, spans, _ = _paired_track_profiles(paired_tracks_path)
     grid = _RETENTION_GRID
 
     figsize = (13, 5.6)
@@ -1472,7 +1495,6 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     axes = fig.subplots(1, 3)
     # margins set so the saved figure is not cropped, which would enlarge its printed text
     fig.subplots_adjust(left=0.08, right=0.98, top=0.93, bottom=0.27, wspace=0.5)
-    summary = {'n_events': int(n_events), 'n_matched_points': int(manual.size)}
 
     ax = axes[0]
     hexes = ax.hexbin(manual, strudl, gridsize=40, extent=(0, 26, 0, 26),
@@ -1490,20 +1512,16 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     ax.legend(loc='upper left', frameon=False, fontsize=font_params['legend_fontsize'])
 
     ax = axes[1]
-    retention, low, high, n_manual, valid = _retention_with_band(spans, grid)
+    retention, low, high, _, valid = _retention_with_band(spans, grid)
     ax.fill_between(grid[valid], low[valid] * 100, high[valid] * 100, color=tint_40, lw=0)
     ax.plot(grid[valid], retention[valid] * 100, color=base, lw=2.5)
 
-    summary['retention'] = {}
     for elongation in (10, 15, 20):
         at = np.argmin(np.abs(grid - elongation))
         ax.plot(elongation, retention[at] * 100, 'o', color=base, ms=8)
         ax.annotate(f'{retention[at] * 100:.0f} %', (elongation, retention[at] * 100),
                     textcoords='offset points', xytext=(6, 6), fontsize=font_params['annotation_fontsize'],
                     color=base)
-        summary['retention'][elongation] = {'retention': float(retention[at]),
-                                            'ci_low': float(low[at]), 'ci_high': float(high[at]),
-                                            'n_manual': int(n_manual[at])}
 
     ax.set(xlim=(5, 24), ylim=(0, 105))
     ax.set_xlabel('$\\epsilon$ [deg]', fontsize=font_params['label_fontsize'])
@@ -1511,15 +1529,8 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
 
     ax = axes[2]
     residual = manual - strudl
-    edges = np.arange(4, 25, 2)
-    centres = 0.5 * (edges[1:] + edges[:-1])
-    quantiles = []
-    for low_edge, high_edge in zip(edges[:-1], edges[1:]):
-        in_bin = (manual >= low_edge) & (manual < high_edge)
-        # under 20 points the 5th and 95th percentiles are just the extremes
-        quantiles.append(np.percentile(residual[in_bin], [5, 25, 50, 75, 95])
-                         if in_bin.sum() >= 20 else [np.nan] * 5)
-    quantiles = np.asarray(quantiles)
+    centres = 0.5 * (_RESIDUAL_BIN_EDGES[1:] + _RESIDUAL_BIN_EDGES[:-1])
+    _, quantiles = _residual_bin_quantiles(manual, residual)
 
     ax.axhline(0, color='0.3', lw=1, ls='--')
     ax.fill_between(centres, quantiles[:, 0], quantiles[:, 4], color=tint_15, lw=0,
@@ -1539,11 +1550,6 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
                             **legend_style))
     ax.legend(handles[2:], labels[2:], bbox_to_anchor=(0.5, -0.345), **legend_style)
 
-    summary['median_residual'] = float(np.median(residual))
-    summary['residual_quantiles'] = {float(centre): dict(zip(('p5', 'p25', 'p50', 'p75', 'p95'),
-                                                             row.tolist()))
-                                     for centre, row in zip(centres, quantiles)}
-
     for ax, letter in zip(axes, 'abc'):
         ax.text(0.0, 1.01, f'({letter})', transform=ax.transAxes, va='bottom', fontweight='bold',
                 fontsize=font_params['heading_fontsize'])
@@ -1555,8 +1561,6 @@ def make_strudl_tracking_performance_plot(paired_tracks_path, color_dict, font_p
     plt.savefig(SAVE_PLOT_PAPER_PATH + 'strudl_tracking_profiles.png', dpi=300,
                 bbox_inches='tight')
     plt.close(fig)
-
-    return summary
 
 
 # 'no_fit' is no forecast; any other outcome but 'arrival' is a predicted non-arrival
@@ -1911,17 +1915,21 @@ def _track_differences(paired_tracks_path):
     Returns
     -------
     pandas.DataFrame
-        Indexed by `cmeID_elevo`: `mean_abs_difference`, the mean |manual - STRUDL| elongation
-        over the time both tracks share (NaN without shared time), and `end_difference`, the
-        manual minus the STRUDL maximum elongation over the whole tracks.
+        Indexed by `cmeID_elevo`: `mean_abs_difference` and `max_abs_difference`, the mean and
+        maximum |manual - STRUDL| elongation over the time both tracks share (NaN without shared
+        time); `end_difference`, the manual minus the STRUDL maximum elongation over the whole
+        tracks; and `coverage`, the STRUDL track's elongation range over the manual one's.
     """
 
     differences = {}
     for _, row in _read_paired_tracks(paired_tracks_path).iterrows():
         manual_interp, strudl = _paired_track_overlap(row)
+        absolute = np.abs(manual_interp - strudl)
         differences[row['cmeID_elevo']] = {
-            'mean_abs_difference': np.abs(manual_interp - strudl).mean() if len(strudl) else np.nan,
-            'end_difference': np.max(row['elongation_manual']) - np.max(row['elongation_strudl'])}
+            'mean_abs_difference': absolute.mean() if len(strudl) else np.nan,
+            'max_abs_difference': absolute.max() if len(strudl) else np.nan,
+            'end_difference': np.max(row['elongation_manual']) - np.max(row['elongation_strudl']),
+            'coverage': np.ptp(row['elongation_strudl']) / np.ptp(row['elongation_manual'])}
 
     return pd.DataFrame.from_dict(differences, orient='index')
 
@@ -2009,11 +2017,12 @@ def forecast_error_summary(tables, labels, track_differences):
     """
     Arrival time error numbers for both arms.
 
-    Returns `labels`; `arms`, per arm `_arm_error_statistics` with `correlations`; `paired`, from
-    `_forecast_error_paired`; and `track_difference`, from `_forecast_track_difference`.
+    Returns `labels`; `tables`; `arms`, per arm `_arm_error_statistics` with `correlations`;
+    `paired`, from `_forecast_error_paired`; and `track_difference`, from
+    `_forecast_track_difference`.
     """
 
-    summary = {'arms': {}, 'labels': list(labels)}
+    summary = {'arms': {}, 'labels': list(labels), 'tables': tables}
 
     for label, table in tables.items():
         summary['arms'][label] = {
@@ -2268,6 +2277,131 @@ def write_strudl_detection_table(prepared, save_path):
                                   'tab:strudl_detection', 'lr', body))
 
 
+FN_QUANTITY_LABELS = {'speed': 'speed', 'halfAngle': 'half-width', 'absLatitude': '|latitude|',
+                      'latitude': 'latitude', 'phiSigned': 'separation phi'}
+
+
+def _odds_ratio_text(odds_ratio, low, high, p_value=None):
+    text = f'{odds_ratio:.2f} [{low:.2f}, {high:.2f}]'
+    return text if p_value is None else f'{text}, p = {_format_p(p_value)}'
+
+
+def write_fn_extra_results(prepared, fn_summary, strata_summary, save_path):
+    """Append the test statistics of `make_strudl_fn_analysis_plot_v2` and `make_strudl_overlap_strata_plot`."""
+
+    width = fn_summary['bin_width_deg']
+    overlap = fn_summary['panels']['overlap']
+    model = overlap['adjusted']
+
+    explanation = ('DONKI CMEs that could appear in the STEREO-A HI-1 field of view, split into those '
+                   'with a matched STRUDL track (TP) and those without (FN), using the raw DONKI '
+                   'parameters. Speed and half-width compare TP with FN by the two-sided Mann-Whitney '
+                   'U test, with Cliff\'s delta (positive: TP larger) and a 95 % bootstrap interval. '
+                   f'The homogeneity tests are chi-squared tests of the detected fraction across the '
+                   f'{width:.0f} deg bins of separation and latitude, leaving out bins expecting fewer '
+                   'than five detections. Overlap odds ratios compare the detection odds of overlapping '
+                   'with non-overlapping CMEs: unadjusted with Fisher\'s exact test, adjusted by a '
+                   'logistic regression on overlap, log speed, half-width, |latitude| and the separation '
+                   'bins, with likelihood-ratio p-values, Wald intervals, continuous odds ratios per '
+                   'interquartile range and separation-bin odds ratios against the average bin. The '
+                   'Mantel-Haenszel odds ratios pool the overlap effect over terciles of one quantity '
+                   'each. The bin-width scan repeats the homogeneity tests and the adjusted overlap '
+                   'odds ratio at each width; the bin odds ratios compare one bin with all other CMEs '
+                   '(conditional estimate, exact interval).')
+
+    visible = prepared['visible']
+    tp, fn = prepared['populations']['TP'], prepared['populations']['FN']
+    half_width = visible['halfAngle']
+    metrics = [('TP', fn_summary['n_tp']), ('FN', fn_summary['n_fn']),
+               ('FN / TP size ratio', f"{fn_summary['n_fn'] / fn_summary['n_tp']:.1f}"),
+               ('Mean speed TP', f"{tp['speed'].mean():.0f} km/s"),
+               ('Half-width values that are ties', _percent(1 - half_width.nunique() / len(half_width)))]
+    for key, unit in (('speed', ' km/s'), ('halfAngle', ' deg')):
+        panel = fn_summary['panels'][key]
+        label = FN_QUANTITY_LABELS[key]
+        metrics += [(f'Median {label} TP / FN', f"{panel['median_tp']:.0f}{unit} / {panel['median_fn']:.0f}{unit}"),
+                    (f"Cliff's delta of {label}", f"{panel['delta']:+.2f} [{panel['delta_ci_low']:+.2f}, "
+                                                  f"{panel['delta_ci_high']:+.2f}]"),
+                    (f'Mann-Whitney p of {label}', _format_p(panel['p']))]
+    for key in ('phiSigned', 'latitude'):
+        panel = fn_summary['panels'][key]
+        metrics.append((f'Chi-squared homogeneity test of {FN_QUANTITY_LABELS[key]}',
+                        f"chi2 = {panel['chi2']:.2f}, dof = {panel['dof']}, p = {_format_p(panel['p'])}"))
+    _, p_value = mannwhitneyu(tp['absLatitude'], fn['absLatitude'], alternative='two-sided')
+    metrics.append(('Median |latitude| TP / FN, Mann-Whitney p',
+                    f"{tp['absLatitude'].median():.0f} deg / {fn['absLatitude'].median():.0f} deg, "
+                    f"p = {_format_p(p_value)}"))
+
+    adjusted_by_width = {}
+    for separation, latitude in zip(*fn_summary['bin_width_sensitivity'].values()):
+        width_deg = separation['bin_width_deg']
+        separation_edges, latitude_edges = _detection_bin_edges(width_deg)
+        bins = {'phiSigned': binned_detection_odds(prepared['populations'], 'phiSigned', separation_edges),
+                'latitude': binned_detection_odds(prepared['populations'], 'latitude', latitude_edges)}
+        adjusted_by_width[width_deg] = _detection_model(visible, bins['phiSigned'])
+        adjusted = adjusted_by_width[width_deg]
+        metrics += [(f'{width_deg:.0f} deg bins: homogeneity p of separation / latitude',
+                     f"{_format_p(separation['p'])} / {_format_p(latitude['p'])}"),
+                    (f'{width_deg:.0f} deg bins: sparse separation bins / CMEs dropped, latitude CMEs dropped',
+                     f"{separation['n_sparse']} / {separation['n_discarded']}, {latitude['n_discarded']}"),
+                    (f'{width_deg:.0f} deg bins: adjusted overlap odds ratio, separation p',
+                     f"{_odds_ratio_text(adjusted['overlap']['odds_ratio'], adjusted['overlap']['ci_low'], adjusted['overlap']['ci_high'], adjusted['overlap']['p'])}, "
+                     f"separation p = {_format_p(adjusted['separation_p'])}")]
+        if width_deg in (30.0, 45.0, 60.0):
+            metrics += [(f"{width_deg:.0f} deg bins: {FN_QUANTITY_LABELS[key]} {_signed_degrees(b['low'])} to "
+                         f"{_signed_degrees(b['high'])} odds ratio (n = {b['nTp'] + b['nFn']})",
+                         'sparse' if b['sparse'] else _odds_ratio_text(b['oddsRatio'], b['ciLow'], b['ciHigh']))
+                        for key in ('phiSigned', 'latitude') for b in bins[key]]
+    overlapping = visible['overlapping'].astype(bool)
+    detected = visible['associatedStrudlID'].notna()
+    metrics += [('Detection rate overlapping / not overlapping',
+                 f'{detected[overlapping].mean() * 100:.1f} % / {detected[~overlapping].mean() * 100:.1f} %'),
+                ('Median half-width overlapping / not overlapping',
+                 f"{half_width[overlapping].median():.0f} deg / {half_width[~overlapping].median():.0f} deg"),
+                ('Overlapping TP / FN', f"{overlap['tp_overlapping']} / {overlap['fn_overlapping']}"),
+                ('Not overlapping TP / FN', f"{overlap['tp_not_overlapping']} / {overlap['fn_not_overlapping']}"),
+                ('Unadjusted overlap odds ratio', _odds_ratio_text(overlap['odds_ratio'], overlap['odds_ratio_ci_low'],
+                                                                   overlap['odds_ratio_ci_high'], overlap['p'])),
+                ('Logistic model CMEs / detected', f"{model['n']} / {model['n_detected']}"),
+                ('Detections per model parameter', f"{model['n_detected'] / model['n_parameters']:.0f}"),
+                ('Adjusted overlap odds ratio', _odds_ratio_text(model['overlap']['odds_ratio'], model['overlap']['ci_low'],
+                                                                 model['overlap']['ci_high'], model['overlap']['p']))]
+    metrics += [(f'Adjusted odds ratio of {label.lower()}, per IQR',
+                 _odds_ratio_text(c['odds_ratio'], c['ci_low'], c['ci_high'], c['p']))
+                for term, label in _DETECTION_MODEL_COVARIATES for c in [model['covariates'][term]]]
+    quartiles = {term: model['covariates'][term]['quartiles'] for term, _ in _DETECTION_MODEL_COVARIATES}
+    metrics.append(('Model IQRs: speed, half-width, |latitude|',
+                    f"{np.exp(quartiles['log_speed'][0]):.0f} to {np.exp(quartiles['log_speed'][1]):.0f} km/s, "
+                    f"{quartiles['half_width'][0]:.0f} to {quartiles['half_width'][1]:.0f} deg, "
+                    f"{quartiles['abs_latitude'][0]:.0f} to {quartiles['abs_latitude'][1]:.0f} deg"))
+    metrics.append(('Separation likelihood-ratio p', _format_p(model['separation_p'])))
+    metrics += [(f"Separation bin {_signed_degrees(b['low'])} to {_signed_degrees(b['high'])} odds ratio",
+                 _odds_ratio_text(b['odds_ratio'], b['ci_low'], b['ci_high'])) for b in model['separation']]
+    metrics.append(('Adjusted overlap odds ratio, spline speed and half-width',
+                    _odds_ratio_text(model['overlap_spline']['odds_ratio'], model['overlap_spline']['ci_low'],
+                                     model['overlap_spline']['ci_high'])))
+    metrics += [(f"Mantel-Haenszel overlap odds ratio over {FN_QUANTITY_LABELS[key]} terciles "
+                 f"({'-'.join(f'{edge:.0f}' for edge in s['edges'])})",
+                 _odds_ratio_text(s['odds_ratio'], s['odds_ratio_ci_low'], s['odds_ratio_ci_high'], s['p']))
+                for key, s in strata_summary.items()]
+
+    lower = [(key, tercile) for key, s in strata_summary.items() for tercile, table in s['tables'].items()
+             if table[0][0] / sum(table[0]) < table[1][0] / sum(table[1])]
+    exceptions = [f'{FN_QUANTITY_LABELS[key]} tercile {tercile + 1}' for key, s in strata_summary.items()
+                  for tercile in s['tables'] if (key, tercile) not in lower]
+    metrics.append(('Strata where overlapping CMEs are detected less often',
+                    f"{len(lower)} of {len(lower) + len(exceptions)}"
+                    + (f" (exceptions: {', '.join(exceptions)})" if exceptions else '')))
+
+    estimates = ([overlap['odds_ratio'], model['overlap_spline']['odds_ratio']]
+                 + [adjusted['overlap']['odds_ratio'] for adjusted in adjusted_by_width.values()]
+                 + [s['odds_ratio'] for s in strata_summary.values()])
+    metrics.append(('Range of the overlap odds ratio over all specifications',
+                    f'{min(estimates):.2f} to {max(estimates):.2f}'))
+
+    append_extra_results(save_path, 'STRUDL false negatives', explanation, metrics)
+
+
 def write_alert_table(summary, save_path):
     """Write alert_table.txt from `geometry_skill_summary` output, without the reference model."""
 
@@ -2299,17 +2433,45 @@ def write_alert_extra_results(summary, save_path):
                    'Earth linked to the CME. Arrivals outside the population are CMEs with a linked '
                    'Earth IPS that could not appear in HI-1A, so no model here can forecast them. '
                    f'The {summary["reference"]} reference predicts an arrival for every CME with a '
-                   'STRUDL match; it is plotted, but left out of alert_table.txt.')
+                   'STRUDL match; it is plotted, but left out of alert_table.txt. POD and SR '
+                   'intervals are 95 % Wilson score intervals. The Fisher tests ask whether STRUDL '
+                   'detection is linked to arrival, among the CMEs Ellipse flags (Ellipse + STRUDL '
+                   'is a subset of Ellipse) and across the whole population.')
 
-    append_extra_results(save_path, 'Earth-arrival alert', explanation,
-                         [('CMEs that could appear in HI-1A', population['n_visible']),
-                          ('Earth arrivals among them', population['n_arrived']),
-                          ('Earth arrivals outside the population',
-                           population['set_totals'][GEOMETRY_OBSERVED] - population['n_arrived']),
-                          *[(f"{summary['reference']} {cell}", reference[cell])
-                            for cell in ('H', 'M', 'FA', 'CR')],
-                          *[(f"{summary['reference']} {score}", f'{reference[score]:.3f}')
-                            for score in ('POD', 'SR', 'CSI', 'bias')]])
+    metrics = [('CMEs that could appear in HI-1A', population['n_visible']),
+               ('Earth arrivals among them', population['n_arrived']),
+               ('Earth arrivals outside the population',
+                population['set_totals'][GEOMETRY_OBSERVED] - population['n_arrived']),
+               *[(f"{summary['reference']} {cell}", reference[cell]) for cell in ('H', 'M', 'FA', 'CR')],
+               ('CMEs without an arrival', _percent(1 - population['n_arrived'] / population['n_visible'])),
+               *[(f"{summary['reference']} {score}", f'{reference[score]:.3f}')
+                 for score in ('POD', 'SR', 'CSI', 'bias', 'accuracy', 'POFD', 'HK')]]
+
+    for label, scores in summary['models'].items():
+        for score, successes, trials in (('POD', scores['H'], scores['H'] + scores['M']),
+                                         ('SR', scores['H'], scores['H'] + scores['FA'])):
+            low, high = proportion_confint(successes, trials, method='wilson')
+            metrics.append((f'{label} {score} [95 % CI]', f'{scores[score]:.2f} [{low:.2f}, {high:.2f}]'))
+        metrics += [(f'{label} FAR', f"{scores['FAR']:.2f}"),
+                    (f'{label} CR share of all cells', _percent(scores['CR'] / scores['total']))]
+
+    ellipse, combined = summary['models']['Ellipse'], summary['models']['Ellipse + STRUDL']
+    metrics += [('Ellipse hits removed by requiring STRUDL', f"{ellipse['H'] - combined['H']} of {ellipse['H']}"),
+                ('Ellipse false alarms removed by requiring STRUDL',
+                 f"{ellipse['FA'] - combined['FA']} of {ellipse['FA']}")]
+
+    for name, table in (('among Ellipse alerts', [[combined['H'], ellipse['H'] - combined['H']],
+                                                  [combined['FA'], ellipse['FA'] - combined['FA']]]),
+                        ('across the population', [[reference['H'], reference['M']],
+                                                   [reference['FA'], reference['CR']]])):
+        odds_ratio, p_value = fisher_exact(table)
+        detected_arrivals = table[0][0] / sum(table[0])
+        detected_non_arrivals = table[1][0] / sum(table[1])
+        metrics.append((f'STRUDL detection of arrivals against non-arrivals {name}',
+                        f'{detected_arrivals * 100:.0f} % against {detected_non_arrivals * 100:.0f} %, '
+                        f'Fisher OR {odds_ratio:.1f}, p = {_format_p(p_value)}'))
+
+    append_extra_results(save_path, 'Earth-arrival alert', explanation, metrics)
 
 
 def _error_with_ci(errors, key):
@@ -2383,8 +2545,112 @@ def write_forecast_extra_results(summary, save_path):
                  f"(n = {correlation['n']})")
                 for column, _, plain, *_ in TRACK_DIFFERENCE_MEASURES
                 for correlation in [track_difference['correlations'][column]]]
+    metrics += _forecast_detail_metrics(summary)
 
     append_extra_results(save_path, 'Arrival time error', explanation, metrics)
+
+
+def _rho_text(x, y):
+    rho, p_value = spearmanr(x, y, nan_policy='omit')
+    return f'{rho:+.2f}, p = {_format_p(p_value)}'
+
+
+def _partial_spearman(x, y, z):
+    """Spearman rho of `x` with `y` with `z` partialled out linearly on ranks, with its t-test p."""
+
+    ranks = [rankdata(values) for values in (x, y, z)]
+
+    def residual(values):
+        return values - np.polyval(np.polyfit(ranks[2], values, 1), ranks[2])
+
+    rho = np.corrcoef(residual(ranks[0]), residual(ranks[1]))[0, 1]
+    dof = len(ranks[2]) - 3
+    p_value = 2 * student_t.sf(abs(rho) * np.sqrt(dof / (1 - rho ** 2)), dof)
+    return rho, p_value
+
+
+def _forecast_detail_metrics(summary):
+    """
+    The forecast error numbers behind the stats file's text: the speed and half-width coupling,
+    the per-CME comparison of the arms, and the robustness checks of panels (c) and (d).
+    """
+
+    labels = summary['labels']
+    manual_label, automatic_label = labels
+    tables = {label: summary['tables'][label].set_index('cmeID_elevo') for label in labels}
+    cmes = summary['paired']['cmes']
+    manual, automatic = (tables[label].loc[cmes] for label in labels)
+    manual_error, automatic_error = manual['error'], automatic['error']
+
+    metrics = [(f'{label}: largest arrival time error', f"{table['error'].max():+.1f} h") for label, table in tables.items()]
+    for label, table in tables.items():
+        rho, p_value = spearmanr(table['speed'], table['halfwidth'])
+        metrics.append((f'{label}: Spearman rho of speed with half-width', f'{rho:+.2f}, p = {_format_p(p_value)}'))
+        for name, (x, z) in (('speed given half-width', ('speed', 'halfwidth')),
+                             ('half-width given speed', ('halfwidth', 'speed'))):
+            rho, p_value = _partial_spearman(table[x], table['error'], table[z])
+            metrics.append((f'{label}: partial Spearman rho of the error with {name}',
+                            f'{rho:+.2f}, p = {_format_p(p_value)}'))
+
+    metrics += [('Common events with identical half-width in both arms',
+                 f"{int((manual['halfwidth'] == automatic['halfwidth']).sum())} of {len(cmes)}"),
+                ('Common events with identical initial speed in both arms',
+                 f"{int((manual['speed'] == automatic['speed']).sum())} of {len(cmes)}"),
+                (f'Common events where {automatic_label} is less accurate',
+                 f'{int((automatic_error.abs() > manual_error.abs()).sum())} of {len(cmes)}'),
+                (f'Common events where {automatic_label} forecasts later',
+                 f'{int((automatic_error > manual_error).sum())} of {len(cmes)}'),
+                ('Common events where both arms miss by at most 20 h',
+                 f'{int(((manual_error.abs() <= 20) & (automatic_error.abs() <= 20)).sum())} of {len(cmes)}'),
+                *[(f'{label} misses of more than 30 h on common events', int((error.abs() > 30).sum()))
+                  for label, error in ((manual_label, manual_error), (automatic_label, automatic_error))],
+                (f'Largest {manual_label} miss on common events', f'{manual_error.abs().max():.1f} h')]
+
+    absolute_difference = automatic_error.abs() - manual_error.abs()
+    metrics.append((f'Median absolute error difference, {automatic_label} minus {manual_label}',
+                    f'{absolute_difference.median():+.1f} h, Wilcoxon p = {_format_p(wilcoxon(absolute_difference).pvalue)}'))
+
+    difference = automatic_error - manual_error
+    largest = difference.idxmax()
+    rest = difference.drop(largest)
+    metrics += [('Largest signed difference', f'{difference[largest]:+.1f} h ({automatic_label} error '
+                                              f'{automatic_error[largest]:+.1f} h)'),
+                ('Without it: median difference and Wilcoxon p',
+                 f'{rest.median():+.1f} h, p = {_format_p(wilcoxon(rest).pvalue)}')]
+
+    data = summary['track_difference']['data']
+    response = data['abs_error_difference']
+    mean_difference = data['mean_abs_difference'].dropna()
+    end_difference = data['end_difference']
+    metrics += [('Mean absolute error difference |Manual| - |STRUDL|', f'{response.mean():+.1f} h'),
+                ('Common events where Manual / STRUDL is more accurate',
+                 f'{int((response < 0).sum())} / {int((response > 0).sum())}'),
+                ('Mean |Manual - STRUDL| elongation, median (range)',
+                 f'{mean_difference.median():.2f} deg ({mean_difference.min():.2f} to {mean_difference.max():.1f})'),
+                ('Events with a mean |Manual - STRUDL| elongation above 3 deg', int((mean_difference > 3).sum())),
+                ('Events with a mean |Manual - STRUDL| elongation below 1 deg and |error difference| <= 10 h',
+                 int(((data['mean_abs_difference'] < 1) & (response.abs() <= 10)).sum())),
+                ('Manual - STRUDL maximum elongation, median (range)',
+                 f'{end_difference.median():+.1f} deg ({end_difference.min():+.1f} to {end_difference.max():+.1f})'),
+                ('Events where STRUDL stops earlier', f'{int((end_difference > 0).sum())} of {len(end_difference)}')]
+
+    for n_dropped, name in ((1, 'largest accuracy loss'), (2, 'two largest accuracy losses')):
+        dropped = response.nsmallest(n_dropped).index
+        rest = data.drop(dropped)
+        losses = ', '.join(f'{response[cme]:+.1f} h' for cme in dropped)
+        metrics += [(f'Without the {name} ({losses}): Spearman rho with the {plain}',
+                     _rho_text(rest[column], rest['abs_error_difference']))
+                    for column, _, plain, *_ in TRACK_DIFFERENCE_MEASURES]
+
+    shift = (manual_error - automatic_error).reindex(data.index)
+    metrics += [('Spearman rho of the absolute error difference with the maximum |Manual - STRUDL| elongation',
+                 _rho_text(data['max_abs_difference'], response)),
+                ('Spearman rho of the absolute error difference with the STRUDL coverage of the manual range',
+                 _rho_text(data['coverage'], response)),
+                *[(f'Spearman rho of the signed shift t_Manual - t_STRUDL with the {plain}', _rho_text(data[column], shift))
+                  for column, _, plain, *_ in TRACK_DIFFERENCE_MEASURES]]
+
+    return metrics
 
 
 def append_extra_results(save_path, title, explanation, metrics):
@@ -2423,10 +2689,27 @@ def write_helcats_extra_results(statistics_path, save_path):
                           ('Mean end-time difference', f"{stats['meanEndErrorHours']:.2f} h")])
 
 
-def write_tracking_extra_results(paired_tracks_path, summary, save_path):
-    """Append the track counts and headline numbers of `make_strudl_tracking_performance_plot`."""
+_RETENTION_REPORTED = (5, 7.5, 10, 12.5, 15, 17.5, 20, 22, 23, 24)
+
+
+def _percent(fraction):
+    return f'{fraction * 100:.0f} %'
+
+
+def write_tracking_extra_results(paired_tracks_path, save_path):
+    """Append the numbers of `make_strudl_tracking_performance_plot`."""
 
     paired_df = pd.read_json(paired_tracks_path)
+    usable = _read_paired_tracks(paired_tracks_path)
+    per_track = [_paired_track_overlap(row) for _, row in usable.iterrows()]
+    points_per_track = np.array([len(strudl_shared) for _, strudl_shared in per_track])
+    track_medians = np.array([np.median(manual_shared - strudl_shared)
+                              for manual_shared, strudl_shared in per_track if len(strudl_shared)])
+
+    manual, strudl, spans, n_events = _paired_track_profiles(paired_tracks_path)
+    residual = manual - strudl
+    retention, low, high, n_manual, valid = _retention_with_band(spans, _RETENTION_GRID)
+    counts, quantiles = _residual_bin_quantiles(manual, residual)
 
     explanation = ('Hand-corrected (manual) STEREO-A HI-1 time-elongation tracks of DONKI CMEs '
                    'paired with the automatic STRUDL track of the same CME. A STRUDL ID means STRUDL '
@@ -2435,21 +2718,54 @@ def write_tracking_extra_results(paired_tracks_path, summary, save_path):
                    'are STRUDL time steps within the time range both tracks share, with the manual '
                    'elongation interpolated onto them. Retention is the share of manual tracks '
                    'covering an elongation whose STRUDL track covers it too, with a 95 % bootstrap '
-                   'interval over tracks; n is the number of manual tracks covering that elongation. '
-                   'The residual is Manual minus STRUDL elongation over all matched points.')
+                   'interval over tracks where at least 10 tracks remain; n is the number of manual '
+                   'tracks covering that elongation. The residual is Manual minus STRUDL elongation '
+                   'over all matched points; the per-track median is the median residual of one track. '
+                   'The residual bins are 2 deg bins of manual elongation, given as the point count and '
+                   'the 5th / 25th / 50th / 75th / 95th percentiles in deg.')
 
-    retention = [(f'Retention at {elongation} deg',
-                  f"{values['retention'] * 100:.0f} % [{values['ci_low'] * 100:.0f}, "
-                  f"{values['ci_high'] * 100:.0f}] (n = {values['n_manual']})")
-                 for elongation, values in summary['retention'].items()]
+    metrics = [('Manual tracks', len(paired_df)),
+               ('Manual tracks with a STRUDL ID', int(paired_df['cmeID_strudl'].notna().sum())),
+               ('Manual tracks with a usable STRUDL track', n_events),
+               ('Usable tracks sharing no time with their manual track', int((points_per_track == 0).sum())),
+               ('Matched track points', int(manual.size)),
+               ('Matched points per track, median (range)',
+                f'{np.median(points_per_track):g} ({points_per_track.min()} to {points_per_track.max()})'),
+               ('Median residual', f'{np.median(residual):.2f} deg'),
+               ('Residual IQR', f"{np.percentile(residual, 25):+.2f} to {np.percentile(residual, 75):+.2f} deg"),
+               ('Mean residual', f'{residual.mean():+.2f} deg'),
+               ('Mean absolute residual', f'{np.abs(residual).mean():.2f} deg'),
+               ('RMS residual', f'{np.sqrt(np.mean(residual ** 2)):.2f} deg'),
+               ('Matched points within 0.5 / 1 / 2 deg',
+                ' / '.join(_percent(np.mean(np.abs(residual) <= limit)) for limit in (0.5, 1, 2))),
+               ('Spearman rho of manual with STRUDL elongation', f'{spearmanr(manual, strudl)[0]:.2f}'),
+               ('Median of the per-track median residuals',
+                f"{np.median(track_medians):+.2f} deg (IQR {np.percentile(track_medians, 25):+.2f} "
+                f"to {np.percentile(track_medians, 75):+.2f})"),
+               ('Tracks with a positive median residual', _percent(np.mean(track_medians > 0)))]
 
-    append_extra_results(save_path, 'STRUDL tracking against manual tracks', explanation,
-                         [('Manual tracks', len(paired_df)),
-                          ('Manual tracks with a STRUDL ID', int(paired_df['cmeID_strudl'].notna().sum())),
-                          ('Manual tracks with a usable STRUDL track', summary['n_events']),
-                          ('Matched track points', summary['n_matched_points']),
-                          *retention,
-                          ('Median residual', f"{summary['median_residual']:.2f} deg")])
+    for elongation in _RETENTION_REPORTED:
+        at = int(np.argmin(np.abs(_RETENTION_GRID - elongation)))
+        band = f' [{low[at] * 100:.0f}, {high[at] * 100:.0f}]' if valid[at] else ''
+        metrics.append((f'Retention at {elongation} deg',
+                        f'{_percent(retention[at])}{band} (n = {n_manual[at]})'))
+
+    metrics += [('Median manual track end', f'{np.median(spans[:, 1]):.1f} deg'),
+                ('Manual tracks reaching 20 deg', int((spans[:, 1] >= 20).sum())),
+                ('Manual tracks reaching 24 deg', int((spans[:, 1] >= 24).sum())),
+                ('Median STRUDL track end', f'{np.median(spans[:, 3]):.1f} deg'),
+                ('Farthest STRUDL point', f'{spans[:, 3].max():.1f} deg'),
+                ('Pairs whose STRUDL track ends first', _percent(np.mean(spans[:, 3] < spans[:, 1]))),
+                ('Tracks starting above 5 deg, STRUDL / manual',
+                 f'{int((spans[:, 2] > 5).sum())} / {int((spans[:, 0] > 5).sum())}')]
+
+    metrics += [(f'Residual bin {low_edge}-{high_edge} deg',
+                 f'{count} points | ' + ' / '.join(f'{value:.2f}' for value in row))
+                for low_edge, high_edge, count, row in zip(_RESIDUAL_BIN_EDGES[:-1], _RESIDUAL_BIN_EDGES[1:],
+                                                           counts, quantiles)]
+    metrics.append(('Spearman rho of the residual with manual elongation', f'{spearmanr(residual, manual)[0]:+.2f}'))
+
+    append_extra_results(save_path, 'STRUDL tracking against manual tracks', explanation, metrics)
 
 
 if __name__ == '__main__':
@@ -2506,28 +2822,29 @@ if __name__ == '__main__':
                                                     overlaps_path=DATA_OVERLAPS_PATH)
 
     for save_path, annotate in ((SAVE_PLOT_PAPER_PATH, True), (SAVE_PLOT_PAPER_BARE_PATH, False)):
-        make_strudl_fn_analysis_plot_v2(fn_analysis_prepared,
-                                        color_dict=color_dict,
-                                        font_params=font_params,
-                                        SAVE_PLOT_PAPER_PATH=save_path,
-                                        bin_width_deg=45.0,
-                                        annotate=annotate)
-        make_strudl_overlap_strata_plot(fn_analysis_prepared,
-                                        color_dict=color_dict,
-                                        font_params=font_params,
-                                        SAVE_PLOT_PAPER_PATH=save_path,
-                                        annotate=annotate)
+        fn_summary = make_strudl_fn_analysis_plot_v2(fn_analysis_prepared,
+                                                     color_dict=color_dict,
+                                                     font_params=font_params,
+                                                     SAVE_PLOT_PAPER_PATH=save_path,
+                                                     bin_width_deg=45.0,
+                                                     annotate=annotate)
+        strata_summary = make_strudl_overlap_strata_plot(fn_analysis_prepared,
+                                                         color_dict=color_dict,
+                                                         font_params=font_params,
+                                                         SAVE_PLOT_PAPER_PATH=save_path,
+                                                         annotate=annotate)
 
     write_strudl_detection_table(fn_analysis_prepared, SAVE_PLOT_PAPER_PATH)
+    write_fn_extra_results(fn_analysis_prepared, fn_summary, strata_summary, SAVE_PLOT_PAPER_PATH)
 
     DATA_PAIRED_TRACKS_PATH = 'STRUDL_Tracking_Analysis/data/manual_vs_strudl_tracks.json'
 
-    tracking_summary = make_strudl_tracking_performance_plot(paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
-                                                             color_dict=color_dict,
-                                                             font_params=font_params,
-                                                             SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
+    make_strudl_tracking_performance_plot(paired_tracks_path=DATA_PAIRED_TRACKS_PATH,
+                                          color_dict=color_dict,
+                                          font_params=font_params,
+                                          SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
 
-    write_tracking_extra_results(DATA_PAIRED_TRACKS_PATH, tracking_summary, SAVE_PLOT_PAPER_PATH)
+    write_tracking_extra_results(DATA_PAIRED_TRACKS_PATH, SAVE_PLOT_PAPER_PATH)
 
     make_donki_venn_plot(donki_df_dedupe, color_dict=color_dict, font_params=font_params, SAVE_PLOT_PAPER_PATH=SAVE_PLOT_PAPER_PATH)
 

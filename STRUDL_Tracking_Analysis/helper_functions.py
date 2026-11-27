@@ -273,6 +273,11 @@ def make_cme_lemniscate(edge_distance, angular_width, lon, lat,resolution=200):
 
     return xr, yr, zr
 
+def donki_lemniscate(cme, apex_distance, resolution):
+    """Lemniscate of a DONKI CME at `apex_distance`; DONKI gives the half-angle, the lemniscate takes the full width."""
+    return np.array(make_cme_lemniscate(apex_distance, 2 * cme["halfAngle"], cme["longitude"],
+                                        cme["latitude"], resolution))
+
 def rot_z(lon):
     lon_rad = np.deg2rad(lon)
     return np.array([
@@ -815,7 +820,7 @@ def leading_edge_separation(profile_a, profile_b):
     return (float(np.median(np.abs(a - b))), n_shared, float(np.median(a)), float(np.median(b)))
 
 
-def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, f=0.7, margin_deg=0.0,
+def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, margin_deg=0.0,
                    resolution=40, pa_bin_deg=PA_BIN_DEG):
     """
     The in-field part of the CME as seen by HI-1A, as an `HI1AFront`.
@@ -824,8 +829,7 @@ def cme_front_hi1a(cme, apex_distance, sta_coord, earth_coord, f=0.7, margin_deg
     the field gets the field's own PA extent; one with nothing in the field gets (None, 0.0) and
     an all-NaN profile.
     """
-    xyz = np.array(make_cme_ellipse(apex_distance, cme["halfAngle"], cme["longitude"],
-                                    cme["latitude"], aspect_ratio_inv=f, resolution=resolution))
+    xyz = donki_lemniscate(cme, apex_distance, resolution)
 
     n_bins = int(round(360.0 / pa_bin_deg))
 
@@ -898,11 +902,11 @@ def cme_trajectory_extrapolate(cme, min_extrapolate_rsun=MIN_EXTRAPOLATE_RSUN):
 
 
 def hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
-                        max_age_days=3.0, f=0.7, margin_deg=0.0, resolution=40,
+                        max_age_days=3.0, margin_deg=0.0, resolution=40,
                         speed_offset=0.0, extrapol=None):
     """
-    First (time, apex distance) in `time_grid` up to time21_5 + `max_age_days` at which the ELEvo
-    ellipsoid reaches HI-1A's FOV, or (None, None).
+    First (time, apex distance) in `time_grid` up to time21_5 + `max_age_days` at which the DONKI
+    lemniscate reaches HI-1A's FOV, or (None, None).
     """
     if any(cme.get(k) is None for k in ("time21_5", "longitude", "latitude", "halfAngle", "speed")):
         return None, None
@@ -925,9 +929,7 @@ def hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
         if R <= 1.0:
             continue
 
-        xyz = make_cme_ellipse(R, cme["halfAngle"], cme["longitude"], cme["latitude"],
-                               aspect_ratio_inv=f, resolution=resolution)
-        if hi1a_fov_reached(np.array(xyz), sta, earth, margin_deg=margin_deg):
+        if hi1a_fov_reached(donki_lemniscate(cme, R, resolution), sta, earth, margin_deg=margin_deg):
             return t, R
 
     return None, None
@@ -935,7 +937,7 @@ def hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
 
 def hi1a_fov_entry_window(cme, time_grid, sta_coords_grid, earth_coords_grid,
                           max_age_days=3.0, window_max_age_days=5.0,
-                          speed_delta=SPEED_DELTA_KMS, f=0.7, margin_deg=0.0, resolution=40):
+                          speed_delta=SPEED_DELTA_KMS, margin_deg=0.0, resolution=40):
     """
     HI-1A entry at the nominal speed and at +-speed_delta/2, as
     (entry_time, entry_distance, early_time, late_time).
@@ -952,7 +954,7 @@ def hi1a_fov_entry_window(cme, time_grid, sta_coords_grid, earth_coords_grid,
 
     def entry_at(speed_offset, horizon):
         return hi1a_fov_entry_time(cme, time_grid, sta_coords_grid, earth_coords_grid,
-                                   max_age_days=horizon, f=f, margin_deg=margin_deg,
+                                   max_age_days=horizon, margin_deg=margin_deg,
                                    resolution=resolution, speed_offset=speed_offset,
                                    extrapol=extrapol)
 
@@ -979,7 +981,7 @@ def hi1a_fov_exit_time(cme, time_grid, sta_coords_grid, entry_time, transit_cap_
     Last (time, apex distance) in `time_grid` at which the CME apex is still inside HI-1A's FOV.
 
     Scans the nominal trajectory from `entry_time` until the apex elongation passes
-    HI1A_ELON_MAX. The apex is used, although entry uses the whole ellipsoid, because a wide
+    HI1A_ELON_MAX. The apex is used, although entry uses the whole lemniscate, because a wide
     CME's flank keeps projecting into the FOV long after its front has passed; it also matches
     the leading-edge HELCATS tracks behind `transit_cap_hours`. Elongation comes from the 3D
     geometry, since the u component of `project_to_hi1a_frame` misses out-of-ecliptic offsets.

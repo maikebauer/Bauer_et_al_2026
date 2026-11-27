@@ -289,7 +289,7 @@ def get_hi1a_fov_possible(donki_df, timeframe=[], max_age_days=2.0, window_max_a
                           helcats_catalogue_path='./data/HCME_WP3_V06.json',
                           helcats_profile_dir='./data/HCME_WP3_V06_TE_PROFILES'):
     """
-    Add when, and whether, each CME's ELEvo ellipsoid enters and leaves STEREO-A HI-1's FOV.
+    Add when, and whether, each CME's DONKI lemniscate enters and leaves STEREO-A HI-1's FOV.
 
     Columns written:
     - 'predictedFirstHI1Atime' / 'predictedFirstHI1AdistanceRsun': entry time and apex distance.
